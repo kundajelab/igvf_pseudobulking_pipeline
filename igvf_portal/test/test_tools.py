@@ -584,8 +584,10 @@ def test_patch_payload_without_aliases() -> None:
     register._THREAD_LOCAL_DATA.register_config = register.RegisterConfig(
         igvf_mode=IgvfMode.prod, profile_id="tabular_file"
     )
-    record_id = register._patch_payload({"record_id": "IGVFFI0000AAAA", "description": "d"})
-    assert record_id == "IGVFFI0000AAAA"
+    assert register._patch_payload({"record_id": "IGVFFI0000AAAA", "description": "d"}) == (
+        "IGVFFI0000AAAA",
+        None,
+    )
     assert fake_connection.patched == [{"description": "d", "@id": "IGVFFI0000AAAA"}]
 
 
@@ -593,6 +595,145 @@ def test_patch_payload_requires_record_id() -> None:
     register._THREAD_LOCAL_DATA.connection = _PatchConnection()
     with pytest.raises(ValueError, match="record_id"):
         register._patch_payload({"description": "d"})
+
+
+class _PostConnection:
+    """Answers each POST the way PConnection.post does, without contacting the Portal."""
+
+    def __init__(self, result: tuple[dict[str, object], int | None] | dict[str, object]) -> None:
+        self.result = result
+        self.payloads: list[dict[str, object]] = []
+        self.kwargs: list[dict[str, object]] = []
+
+    def post(
+        self, payload: dict[str, object], **kwargs: object
+    ) -> tuple[dict[str, object], int | None] | dict[str, object]:
+        self.payloads.append(payload)
+        self.kwargs.append(kwargs)
+        return self.result
+
+
+_POST_PAYLOAD: Final[dict[str, object]] = {
+    "aliases": ["lab:x-peaks_bb"],
+    "file_set": "/pseudobulk-sets/IGVFDS0000PPPP/",
+    "submitted_file_name": "IGVFFI0000BBBB.bb",
+}
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        # POSTed: a new record
+        (
+            ({"accession": "IGVFFI0000NNNN"}, 201),
+            {
+                "accession": "IGVFFI0000NNNN",
+                "file_set_accession": "IGVFDS0000PPPP",
+                "file_name": "IGVFFI0000BBBB.bb",
+                "new": "true",
+            },
+        ),
+        # an existing record was changed with a PUT
+        (
+            ({"accession": "IGVFFI0000EEEE"}, 200),
+            {
+                "accession": "IGVFFI0000EEEE",
+                "file_set_accession": "IGVFDS0000PPPP",
+                "file_name": "IGVFFI0000BBBB.bb",
+                "new": "false",
+            },
+        ),
+        # an existing record needed no changes
+        (({"accession": "IGVFFI0000EEEE"}, None), None),
+        # a dry run
+        ({}, None),
+    ],
+)
+def test_post_payload_change(
+    result: tuple[dict[str, object], int | None] | dict[str, object],
+    expected: dict[str, str] | None,
+) -> None:
+    connection = _PostConnection(result)
+    register._THREAD_LOCAL_DATA.connection = connection
+    register._THREAD_LOCAL_DATA.register_config = register.RegisterConfig(
+        igvf_mode=IgvfMode.prod, profile_id="tabular_file"
+    )
+    assert register._post_payload(dict(_POST_PAYLOAD)) == ("lab:x-peaks_bb", expected)
+    assert connection.payloads == [_POST_PAYLOAD]
+    assert connection.kwargs[0]["return_original_status_code"] is True
+
+
+def test_post_payload_change_without_file_set() -> None:
+    """Records that are not files, or have no file set, are logged with empty columns."""
+    register._THREAD_LOCAL_DATA.connection = _PostConnection(({"uuid": "u-1"}, 201))
+    register._THREAD_LOCAL_DATA.register_config = register.RegisterConfig(
+        igvf_mode=IgvfMode.prod, profile_id="document"
+    )
+    assert register._post_payload({"aliases": ["lab:doc"]}) == (
+        "lab:doc",
+        {"accession": "u-1", "file_set_accession": "", "file_name": "", "new": "true"},
+    )
+
+
+class _RegisterConnection:
+    """Just enough of a PConnection for register() to start its workers."""
+
+    class _Profiles:
+        def get_profile_from_id(self, _profile_id: str) -> object:
+            return FAKE_SCHEMA
+
+    profiles = _Profiles()
+
+    def use_profiles(self, profiles: object) -> None:
+        pass
+
+
+def test_register_log_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only created and changed records are logged, in input order."""
+    monkeypatch.setattr(
+        register.RegisterConfig, "new_connection", property(lambda _self: _RegisterConnection())
+    )
+
+    def fake_post(payload: dict[str, object]) -> tuple[str, register.ChangeLogRow | None]:
+        accession = cast(str, payload["description"])
+        if accession == "unchanged":
+            return accession, None
+        return accession, register.ChangeLogRow(
+            accession=accession,
+            file_set_accession="IGVFDS0000PPPP",
+            file_name=f"{accession}.bb",
+            new="true" if accession.endswith("NNNN") else "false",
+        )
+
+    monkeypatch.setattr(register, "_post_payload", fake_post)
+    infile = tmp_path / "records.json"
+    infile.write_text(
+        "".join(
+            json.dumps({"description": d})
+            for d in ("IGVFFI0000NNNN", "unchanged", "IGVFFI0000EEEE")
+        )
+    )
+    log = tmp_path / "changes.tsv"
+    register.register(infile=infile, profile_id="tabular_file", log_changes=log, num_workers=2)
+    assert log.read_text() == (
+        "accession\tfile_set_accession\tfile_name\tnew\n"
+        "IGVFFI0000NNNN\tIGVFDS0000PPPP\tIGVFFI0000NNNN.bb\ttrue\n"
+        "IGVFFI0000EEEE\tIGVFDS0000PPPP\tIGVFFI0000EEEE.bb\tfalse\n"
+    )
+
+
+@pytest.mark.parametrize(("patch", "remove_property"), [(True, []), (False, ["description"])])
+def test_register_log_changes_requires_post(
+    tmp_path: Path, patch: bool, remove_property: list[str]
+) -> None:
+    with pytest.raises(ValueError, match="only supported when POSTing"):
+        register.register(
+            infile=tmp_path / "records.json",
+            profile_id="tabular_file",
+            log_changes=tmp_path / "changes.tsv",
+            patch=patch,
+            remove_property=remove_property,
+        )
 
 
 def test_load_blacklist_missing(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 import csv
 import json
+import logging
 import re
 import time
 from collections.abc import Iterable, Iterator, Mapping
@@ -9,6 +10,7 @@ from threading import local
 from typing import Final, cast
 
 import igvf_utils.utils as iuu
+import requests
 from igvf_utils.profiles import IgvfSchema, Profiles
 
 import igvf_portal.register_config as config_defaults
@@ -17,6 +19,7 @@ from igvf_portal.connection import PConnection
 from igvf_portal.constants import VERSION
 from igvf_portal.enums import Concurrency, IgvfMode, LogLevel
 from igvf_portal.register_config import RegisterConfig
+from igvf_portal.types import ChangeLogRow
 
 _STR_REGEX: Final[re.Pattern] = re.compile(r'\'|"')
 
@@ -61,6 +64,9 @@ RECORD_ID_FIELD = "record_id"
 """RECORD_ID_FIELD is a special field that won't be skipped in the create_payload() function.
 It is used when patching objects to indicate the identifier of the record to patch.
 """
+
+type _RegisteredRecord = tuple[str, ChangeLogRow | None]
+"""The identifier of a registered record, and the change to log for it, if any."""
 
 
 def _init_worker(register_config: RegisterConfig, profiles: Profiles) -> None:
@@ -317,7 +323,7 @@ def _iter_payloads_from_json(
         yield payload
 
 
-def _remove_and_patch_payload(payload: dict[str, object]) -> str:
+def _remove_and_patch_payload(payload: dict[str, object]) -> _RegisteredRecord:
     """Execute the remove_and_patch function for the payload, with options from _REGISTER_CONFIG."""
     connection: PConnection = _THREAD_LOCAL_DATA.connection
     register_config: RegisterConfig = _THREAD_LOCAL_DATA.register_config
@@ -336,11 +342,12 @@ def _remove_and_patch_payload(payload: dict[str, object]) -> str:
         extend_array_values=not register_config.overwrite_array_values,
     )
 
-    # a patch payload identifies its record by record_id, and need not have aliases
-    return cast(str, record_id)
+    # a patch payload identifies its record by record_id, and need not have aliases. Changes are
+    # not logged for patches.
+    return cast(str, record_id), None
 
 
-def _patch_payload(payload: dict[str, object]) -> str:
+def _patch_payload(payload: dict[str, object]) -> _RegisteredRecord:
     """Execute the patch function for the payload, using options from _REGISTER_CONFIG."""
     connection: PConnection = _THREAD_LOCAL_DATA.connection
     register_config: RegisterConfig = _THREAD_LOCAL_DATA.register_config
@@ -357,24 +364,72 @@ def _patch_payload(payload: dict[str, object]) -> str:
         payload=payload, extend_array_values=not register_config.overwrite_array_values
     )
 
-    # a patch payload identifies its record by record_id, and need not have aliases
-    return cast(str, record_id)
+    # a patch payload identifies its record by record_id, and need not have aliases. Changes are
+    # not logged for patches.
+    return cast(str, record_id), None
 
 
-def _post_payload(payload: dict[str, object]) -> str:
-    """Execute the post function for the payload, using options from _REGISTER_CONFIG."""
+def _post_payload(payload: dict[str, object]) -> _RegisteredRecord:
+    """Execute the post function for the payload, using options from _REGISTER_CONFIG.
+
+    Returns the record's first alias, and the change to log if the record was created, or if an
+    existing record was changed.
+    """
     connection: PConnection = _THREAD_LOCAL_DATA.connection
     register_config: RegisterConfig = _THREAD_LOCAL_DATA.register_config
+    # NOTE: post copies the payload, but read these first so as not to depend on that.
+    alias = cast(list[str], payload["aliases"])[0]
+    file_set = payload.get("file_set")
+    file_name = payload.get("submitted_file_name")
 
-    connection.post(
+    result = connection.post(
         payload,
         require_aliases=True,
         upload_file=register_config.upload_file,
         upload_duplicate=register_config.upload_duplicate,
         expect_patch=register_config.expect_patch,
+        return_original_status_code=True,
+    )
+    if not isinstance(result, tuple):
+        # a dry run, which changes nothing
+        return alias, None
+    record, status_code = result
+    if status_code is None:
+        # the existing record needed no changes, or was left alone because upload_duplicate=False
+        return alias, None
+    # a new record is created by the POST, an existing one is changed by a PUT
+    return alias, ChangeLogRow(
+        accession=cast(str, record.get("accession", record.get("uuid", alias))),
+        file_set_accession="" if file_set is None else _last_path_part(cast(str, file_set)),
+        file_name="" if file_name is None else cast(str, file_name),
+        new="true" if status_code == requests.codes.created else "false",
     )
 
-    return cast(list[str], payload["aliases"])[0]
+
+def _last_path_part(record_id: str) -> str:
+    """Reduce a Portal path such as '/pseudobulk-sets/IGVFDS0000AAAA/' to its accession.
+
+    An accession or alias is returned unchanged.
+    """
+    return record_id.strip("/").rsplit("/", 1)[-1]
+
+
+def _iter_changes(
+    registered: Iterable[_RegisteredRecord],
+    num_records: int,
+    update_secs: float,
+    logger: logging.Logger,
+) -> Iterator[ChangeLogRow]:
+    """Yield the changes as payloads are registered, logging progress."""
+    t_last = time.time()
+    for idx, (record_id, change) in enumerate(registered, start=1):
+        logger.debug(f"Processed {record_id}")
+        t_now = time.time()
+        if t_now - t_last > update_secs:
+            t_last = t_now
+            logger.info(f"Processed {idx} / {num_records} records.")
+        if change is not None:
+            yield change
 
 
 def register(
@@ -397,6 +452,7 @@ def register(
     num_workers: int = 16,
     update_secs: float = 30.0,
     log_level: LogLevel = LogLevel.info,
+    log_changes: Path | None = None,
 ) -> None:
     """Register data with the IGVF Portal.
 
@@ -427,6 +483,11 @@ def register(
         num_workers: Number of connections to the IGVF Portal. Must be >= 1.
         update_secs: Time in seconds between progress logs
         log_level: Log level for output
+        log_changes: If set, write a TSV here listing each record that was created or changed, with
+          columns accession, file_set_accession, file_name (its submitted_file_name), and new
+          ("true" if created, "false" if changed). Only supported when POSTing. A dry run changes
+          nothing, so logs no records. If registering fails partway, the records registered
+          before the failure are still logged.
     """
     utils.check_access_keys()
     utils.fix_igvf_logging(level=log_level.value)
@@ -448,6 +509,9 @@ def register(
         continue_on_failed_credentials=continue_on_failed_credentials,
         expect_patch=expect_patch,
     )
+
+    if log_changes is not None and (patch or register_config.rm_patch):
+        raise ValueError("log_changes is only supported when POSTing, not patching.")
 
     # Get connection into submit mode:
     connection = register_config.new_connection
@@ -472,16 +536,20 @@ def register(
         initializer=_init_worker,
         initargs=(register_config, connection.profiles),
     ) as executor:
-        mapped_futures = executor.map(register_func, payloads, buffersize=2 * num_workers)
-        num_futures = len(payloads)
         t_start = time.time()
-        t_last = t_start
-        for idx, record_id in enumerate(mapped_futures, start=1):
-            logger.debug(f"Processed {record_id}")
-            t_now = time.time()
-            if t_now - t_last > update_secs:
-                t_last = t_now
-                logger.info(f"Processed {idx} / {num_futures} records.")
+        changes = _iter_changes(
+            executor.map(register_func, payloads, buffersize=2 * num_workers),
+            num_records=len(payloads),
+            update_secs=update_secs,
+            logger=logger,
+        )
+        if log_changes is None:
+            for _ in changes:
+                pass
+        else:
+            utils.write_csv(
+                rows=changes, output_csv=log_changes, row_type=ChangeLogRow, sep="\t", logger=logger
+            )
 
     duration = time.time() - t_start
-    logger.info(f"Processed {num_futures} records in {duration:.1f} sec.")
+    logger.info(f"Processed {len(payloads)} records in {duration:.1f} sec.")

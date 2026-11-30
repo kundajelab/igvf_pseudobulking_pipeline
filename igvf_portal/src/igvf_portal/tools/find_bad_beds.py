@@ -123,8 +123,9 @@ def _check_bed(
         need_filter = any(
             pattern.search(error) is not None for pattern in (_BAD_END_PATTERN, _BAD_SCORE_PATTERN)
         )
-        if (not need_filter) and (big_bed_record is not None):
+        if not (need_filter or big_bed_record is None):
             # don't need to fix this record
+            logger.info(f"{pseudobulk_id} {content_type} does not need to be fixed.")
             return
         # find the required reference fasta accession
         fasta_accession = _get_fasta_accession(
@@ -132,7 +133,8 @@ def _check_bed(
         )
         if fasta_accession is None:
             logger.warning(
-                f"Skipping processing {pseudobulk_id} because no valid FASTA could be found."
+                f"Skipping processing {pseudobulk_id} {content_type} because no valid FASTA could"
+                " be found."
             )
             return
         # write reference fasta accession
@@ -246,6 +248,44 @@ def _init_worker(register_config: RegisterConfig, output: Path) -> None:
     _THREAD_LOCAL_DATA.output = output
 
 
+def _check_bad_pseudobulk(pseudobulk: dict[str, object]) -> bool:
+    """Return True if the pseudobulk has audit errors or is missing fragments or peaks bigBeds."""
+    if "audit" in pseudobulk:
+        return True
+    needs_big_bed = {("fragments", "tsv"), ("peaks", "bed")}
+    needed: set[str] = set()
+    found: set[str] = set()
+
+    for file_record in cast(list[IgvfRecord], pseudobulk["files"]):
+        if utils.file_not_in_portal(file_record):
+            continue
+        if file_record["file_format"] == "bigBed":
+            found.add(file_record["content_type"])
+        elif (file_record["content_type"], file_record["file_format"]) in needs_big_bed:
+            needed.add(file_record["content_type"])
+    return len(needed - found) > 0
+
+
+def _find_bad_pseudobulks(
+    connection: PConnection, lab: str, max_pseudobulks: int | None
+) -> list[dict[str, object]]:
+    """Find all the pseudobulks that need to be checked for repairs."""
+    all_pseudobulks = connection.search_records(
+        "PseudobulkSet",
+        field_filters={"status!": "deleted", "lab.@id": lab},
+        field=(
+            "@id",
+            "files.content_type",
+            "files.file_format",
+            "files.status",
+            "files.upload_status",
+            "audit.ERROR.category",
+        ),
+        limit="all" if max_pseudobulks is None else max_pseudobulks,
+    )
+    return list(filter(_check_bad_pseudobulk, all_pseudobulks))
+
+
 def find_bad_beds(
     *,
     output: Path = Path("."),
@@ -288,32 +328,12 @@ def find_bad_beds(
     connection = register_config.new_connection
 
     # Query all pseudobulks with an error
-    pseudobulks = connection.search_records(
-        "PseudobulkSet",
-        limit="all" if max_pseudobulks is None else max_pseudobulks,
-        field_filters={
-            "status!": "deleted",
-            "audit.ERROR.category": "*",
-            "lab.@id": lab,
-        },
-        field=_PSEUDOBULK_SEARCH_FIELDS,
+    pseudobulks = _find_bad_pseudobulks(
+        connection=connection, lab=lab, max_pseudobulks=max_pseudobulks
     )
     if len(pseudobulks) == 0:
         logger.info("No PseudobulkSets with errors were found")
         return
-    """
-    This would find bad tabular files, but it's not clear how to look for missing big-beds in
-    otherwise okay pseudobulks
-    tabular_files = connection.search_records(
-        "TabularFile",
-        field_filters={
-            "status!": "deleted",
-            "validation_error_detail": "*",
-            "lab.@id": "/labs/anshul-kundaje/",
-            "file_set.file_set_type": "gene expression pseudobulk"
-        },
-    )
-    """
 
     # Iterate through all queried pseudobulk sets.
     _iter_rows(

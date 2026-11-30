@@ -155,6 +155,15 @@ class GeneInfoRow(TypedDict):
     ribo: bool
 
 
+class ChangeLogRow(TypedDict):
+    """Class with fields of a row in the log of records that register created or changed."""
+
+    accession: str
+    file_set_accession: str
+    file_name: str
+    new: Literal["true", "false"]
+
+
 class TssRow(TypedDict):
     """Class with fields of a row in a transcription start site (TSS) table."""
 
