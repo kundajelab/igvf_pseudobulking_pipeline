@@ -1,10 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
 
 // Write the mapping from cell name to annotation that IGVF_UPLOAD needs. It only depends on the
 // metadata, so unlike the rest of the pseudobulking it is made whether or not there is RNA data.
 process ANNOTATION_MAPPING {
     cpus 1
-    memory '4 GB'
+    memory { oomMemoryOf(task, baseMem) }
+    maxRetries { oomMaxRetriesOf(task, baseMem) }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output",
@@ -18,6 +20,12 @@ process ANNOTATION_MAPPING {
 
     script:
     annotation_mapping = "cell_name_to_annotation_mapping.tsv"
+    // Every metadata row is held in memory. Measured peak: ~0.42 GB per million rows, which was
+    // ~95 bytes per byte of a compressed metadata file of 16.5 million rows, or ~1.85 bytes per byte
+    // uncompressed. Compression ratios vary between files, so allow some margin; running out of
+    // memory still retries with more.
+    bytesPerInputByte = metadata_file.name.endsWith('.gz') ? 100 : 2
+    baseMem = 2.GB + 1.B * bytesPerInputByte * metadata_file.size()
     """
     export PYTHON_GIL=1
     pseudobulk annotation-mapping \
