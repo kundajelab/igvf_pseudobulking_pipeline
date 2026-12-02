@@ -6,12 +6,12 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# Each pattern must match one line per process. errorStrategy's call may be on the next line.
+# Each pattern must match one line per process. errorStrategy's call may be on a later line.
 required=(
     '^ +memory \{ oomMemoryOf\(task, '
     '^ +time \{ retryTimeOf\(task, '
     '^ +errorStrategy \{'
-    'retryErrorStrategy\(task, '
+    'retryErrorStrategy\('
     '^ +maxRetries \{ retryMaxRetries\(\) \}'
 )
 

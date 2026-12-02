@@ -29,6 +29,7 @@ process FILTER_TO_BIG_BED {
 
     script:
     baseMem = 1.GB + 10.B * bed_files.collect { bed -> bed.size() }.max()
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
     baseTime = 2.h
     output_dir = "output"
     big_beds = bed_accessions.collect { accession -> "${output_dir}/${accession}.bb" }

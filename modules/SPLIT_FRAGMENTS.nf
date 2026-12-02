@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process SPLIT_FRAGMENTS {
     // -in environments with high contention, only use 5 cpus (any more will actually be *SLOWER*)
@@ -38,9 +38,16 @@ process SPLIT_FRAGMENTS {
     // barcode strings. Fragment.from_line interns those two strings so that all the fragments in a
     // file share one object per distinct value; without that it measures ~346 bytes instead.
     baseMem = 1.GB + 12.KB * num_unique_barcodes + 200.B * num_kept_fragments
-    baseTime = 2.h
+    // 99th percentile of realtime in past runs with 8 cpus (n=589): 436 s + 483 s per GB of the
+    // compressed fragments file (reading all of it) + 23 s per million kept fragments (sorting and
+    // writing them). Kept fragments alone fit poorly: a file whose barcodes are mostly dropped is
+    // still slow to read.
+    // NOTE: num_kept_fragments is an Integer, so divide before multiplying, or it overflows.
+    baseTime = paddedTime(
+        1.s * (440 + 485 * fragments_file.size() / 2 ** 30 + 23 * (num_kept_fragments / 1e6))
+    )
     """
-    1>&2 echo "Requested ${task.memory} to process ${num_unique_barcodes} unique barcodes and ${num_kept_fragments} fragments."
+    1>&2 echo "Requested ${task.memory} and ${task.time} to process ${num_unique_barcodes} unique barcodes and ${num_kept_fragments} fragments."
     export PYTHON_GIL=0
     export PYTHON_JIT=1
     pseudobulk split-fragments \

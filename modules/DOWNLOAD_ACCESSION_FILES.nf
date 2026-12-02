@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Use aria2c to download all accession files in parallel
 process DOWNLOAD_ACCESSION_FILES {
@@ -29,7 +29,9 @@ process DOWNLOAD_ACCESSION_FILES {
 
     script:
     baseMem = 8.GB
-    baseTime = 2.h
+    // longest realtime in past runs (n=199) was 22.4 min. How much it downloads is not known
+    // until it asks the Portal, and the number of accessions made no measurable difference.
+    baseTime = paddedTime(23.min)
     aria2c_input_file = "aria2c_input.txt"
     """
     # get the download URLs (already redirected into S3) for files in each accession, and write to an aria2c input file

@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process WRITE_SUMMARY {
     cpus 2
@@ -25,7 +25,8 @@ process WRITE_SUMMARY {
 
     script:
     baseMem = 24.GB
-    baseTime = 2.h
+    // longest realtime in past runs (n=122) was 3.7 min
+    baseTime = paddedTime(4.min)
     input_summary_stats = "${metadata_file.getSimpleName()}.summary-stats.tsv"
     qc_report = "${metadata_file.getSimpleName()}.qc.html"
     num_frag = fragment_accession_ids.size()

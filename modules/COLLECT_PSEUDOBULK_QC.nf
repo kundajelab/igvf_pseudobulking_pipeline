@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process COLLECT_PSEUDOBULK_QC {
     cpus 2
@@ -20,7 +20,8 @@ process COLLECT_PSEUDOBULK_QC {
 
     script:
     baseMem = 8.GB
-    baseTime = 2.h
+    // longest realtime in past runs (n=125) was 6 s
+    baseTime = paddedTime(1.min)
     pseudobulk_qc = "pseudobulk_qc.tsv.gz"
     """
     find -L qc_summaries -type f -name "*.tsv" \

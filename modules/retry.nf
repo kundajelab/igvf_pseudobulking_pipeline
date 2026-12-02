@@ -1,7 +1,7 @@
 // Shared retry policy for every process. A process estimates a starting memory `baseMem` and time
 // `baseTime` (in its script block, or inline), and declares:
 //
-//     include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+//     include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 //
 //     process EXAMPLE {
 //         memory { oomMemoryOf(task, baseMem) }
@@ -11,7 +11,10 @@
 //         ...
 //         script:
 //         baseMem = 2.GB + 1.GB * someInputSize
-//         baseTime = 2.h
+//         baseTime = paddedTime(1.s * (60 + 100 * someInputSize / 2 ** 30))
+//
+// Time estimates are fits to the 99th percentile of realtime in past runs' traces, padded by
+// paddedTime.
 //
 // Each failed attempt is classified by its exit status and by what Slurm wrote at the end of its
 // .command.log, and retried only for a reason with budget left:
@@ -155,6 +158,13 @@ def oomMemoryOf(task, baseMem) {
     def previous = task.previousTrace.memory as long
     def previousOom = wasOutOfMemory(task.exitStatus, task.previousTrace.get("workdir"))
     return (previousOom ? 2 * previous : previous).B
+}
+
+// Time to request for a task estimated to take estimate: twice that, or 30 minutes more, whichever
+// is longer. Fitted estimates leave out slow nodes and contention, which matter most for short tasks.
+def paddedTime(estimate) {
+    def estimateMs = estimate.toMillis()
+    nextflow.util.Duration.of(Math.max(2 * estimateMs, estimateMs + 30.min.toMillis()))
 }
 
 // Time for this attempt: the estimate on the first, then twice the last attempt's when it ran out

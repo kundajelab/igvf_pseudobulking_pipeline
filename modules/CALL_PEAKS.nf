@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process CALL_PEAKS {
     cpus 1
@@ -55,7 +55,8 @@ process CALL_PEAKS {
         .collect { bedgraph -> bedgraph.size() }
         .sum()
     baseMem = 1.MB * ((2560 + 2.75 * ppoisSize / 2 ** 20) as long)
-    baseTime = 2.h
+    // 99th percentile of realtime in past runs (n=12501): 34 s + 183 s per GB of ppoisSize
+    baseTime = paddedTime(1.s * (40 + 185 * ppoisSize / 2 ** 30))
     // Leave 1 GB for the rest of the pipeline. By default sort sizes its buffer from the node's
     // physical memory, which can exceed the job's limit.
     sort_buffer_size = "${Math.max(256, task.memory.toMega() - 1024)}M"

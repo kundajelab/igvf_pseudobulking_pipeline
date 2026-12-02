@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // How much memory an ATAC QC file takes once loaded. A TSS matrix .npz is compressed, and loading it
 // expands it to the total size of the arrays inside, which the zip index records, so it is read
@@ -20,26 +20,31 @@ def loadedQcSize(qc_file) {
     }
 }
 
-// Starting memory for a batch. Fitted to 147 completed tasks and 39 that ran out of memory: peak RSS is
-// 0.10 GB + 0.92 x the largest single analysis set's ATAC QC (its table, plus its TSS matrix as
-// loaded) that a pseudobulk loads (R^2 0.79), since summarize-pseudobulk-qc loads one analysis set
-// at a time and keeps only the pseudobulk's cells. Pseudobulks in a batch run one after another, so
-// the largest one sets the peak. Which analysis sets a pseudobulk loads is not known here, so take
-// the largest of all of them, which every batch stages.
-def summarizeQcMemory(atac_qc_files) {
-    def largest_analysis_set_qc = atac_qc_files
+// Memory that the largest single analysis set's ATAC QC (its table, plus its TSS matrix as loaded)
+// takes. summarize-pseudobulk-qc loads one analysis set at a time and keeps only the pseudobulk's
+// cells. Which analysis sets a pseudobulk loads is not known here, so take the largest of all of
+// them, which every batch stages.
+def largestQcLoad(atac_qc_files) {
+    atac_qc_files
         .groupBy { qc_file -> qc_file.name.replaceAll(/(_tss_matrix\.npz|\.tsv)$/, "") }
         .collect { _analysis_set, qc_files -> qc_files.collect { qc_file -> loadedQcSize(qc_file) }.sum() }
         .max() ?: 0
-    return 1.MB * ((1536 + largest_analysis_set_qc / 2 ** 20) as long)
 }
 
-// Time for a batch: each pseudobulk should take around one minute. On rare occasions jobs can hang
-// due to the workdir not having files updated, and since there are many of these jobs they are more
-// likely to be affected; a hang now costs a retry of the whole batch, so keep the cap tight. A
-// genuinely slow batch gets twice the time on retry (see retry.nf).
-def summarizeQcTime(manifest) {
-    10.min + 2.min * manifest.size()
+// Starting memory for a batch. Fitted to 147 completed tasks and 39 that ran out of memory: peak RSS is
+// 0.10 GB + 0.92 x the largest single analysis set's ATAC QC that a pseudobulk loads (R^2 0.79).
+// Pseudobulks in a batch run one after another, so the largest one sets the peak.
+def summarizeQcMemory(atac_qc_files) {
+    return 1.MB * ((1536 + largestQcLoad(atac_qc_files) / 2 ** 20) as long)
+}
+
+// Time for a batch. 99th percentile of realtime in past runs of batches (n=2179): 91 s + 8 s per
+// pseudobulk + 3.9 s per pseudobulk per GB of the largest analysis set's ATAC QC (largestQcLoad).
+// On rare occasions jobs can hang due to the workdir not having files updated; a hang costs a retry
+// of the whole batch, with twice the time (see retry.nf).
+def summarizeQcTime(manifest, atac_qc_files) {
+    def numPseudobulks = manifest.size()
+    paddedTime(1.s * (95 + numPseudobulks * (8 + 4 * largestQcLoad(atac_qc_files) / 2 ** 30)))
 }
 
 // Group a channel of per-pseudobulk tuples of the form
@@ -76,9 +81,11 @@ process SUMMARIZE_PSEUDOBULK_QC {
     // see summarizeQcMemory and summarizeQcTime for the models, and retry.nf for growing them on retry
     // NOTE: computed in the directives rather than the script block, so that stub runs get them too.
     memory { oomMemoryOf(task, summarizeQcMemory(atac_qc_files)) }
-    time { retryTimeOf(task, summarizeQcTime(manifest)) }
+    time { retryTimeOf(task, summarizeQcTime(manifest, atac_qc_files)) }
     errorStrategy {
-        retryErrorStrategy(task, summarizeQcMemory(atac_qc_files), summarizeQcTime(manifest))
+        retryErrorStrategy(
+            task, summarizeQcMemory(atac_qc_files), summarizeQcTime(manifest, atac_qc_files)
+        )
     }
     maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"

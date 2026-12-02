@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Write the mapping from cell name to annotation that IGVF_UPLOAD needs. It only depends on the
 // metadata, so unlike the rest of the pseudobulking it is made whether or not there is RNA data.
@@ -28,7 +28,8 @@ process ANNOTATION_MAPPING {
     // memory still retries with more.
     bytesPerInputByte = metadata_file.name.endsWith('.gz') ? 100 : 2
     baseMem = 2.GB + 1.B * bytesPerInputByte * metadata_file.size()
-    baseTime = 2.h
+    // longest realtime in past runs (n=72) was 12 s
+    baseTime = paddedTime(1.min)
     """
     export PYTHON_GIL=1
     pseudobulk annotation-mapping \

@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process PSEUDOBULK_RNA {
     cpus 16
@@ -44,7 +44,8 @@ process PSEUDOBULK_RNA {
     totalSize = h5ads.collect { h5ad -> h5ad.size() }
         .sort{ s -> -s }.take(Math.min(task.cpus, h5ads.size())).sum()
     baseMem = 1.MB * ((1024 + 7.5 * totalSize / 2 ** 20 + 512 * task.cpus) as long)
-    baseTime = 6.h
+    // 99th percentile of realtime in past runs with 16 cpus (n=62): 23 s + 117 s per GB of totalSize
+    baseTime = paddedTime(1.s * (25 + 118 * totalSize / 2 ** 30))
     """
     export PYTHON_GIL=1
     pseudobulk pseudobulk-rna \

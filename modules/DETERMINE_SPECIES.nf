@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Use aria2c to download all accession files in parallel
 process DETERMINE_SPECIES {
@@ -23,7 +23,8 @@ process DETERMINE_SPECIES {
 
     script:
     baseMem = 8.GB
-    baseTime = 2.h
+    // longest realtime in past runs (n=160) was 6 min, waiting on the Portal
+    baseTime = paddedTime(6.min)
     // NOTE: get-species splits its argument on commas, so the accessions have to be joined rather
     // than interpolated as a list: "${accessions}" would render a groovy List as "[A, B]" and the
     // brackets would end up in the first and last accession it tries to look up.

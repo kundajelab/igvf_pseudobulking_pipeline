@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process IGVF_UPLOAD {
     secret 'IGVF_API_KEY'
@@ -41,7 +41,9 @@ process IGVF_UPLOAD {
 
     script:
     baseMem = 8.GB
-    baseTime = 24.h  // should be plenty of time, no reason to cheap out here and try to be exact
+    // longest realtime in past runs (n=108) was 9.5 h, for three dry runs at once while the Portal
+    // was slow; how long it takes depends more on the Portal than on the files
+    baseTime = paddedTime(9.5.h)
     upload_script = "upload.sh"
     upload_tsvs_dir = "upload_tsvs"
     """

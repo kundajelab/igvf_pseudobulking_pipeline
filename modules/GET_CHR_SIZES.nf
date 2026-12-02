@@ -17,6 +17,7 @@ process GET_CHR_SIZES {
 
     script:
     baseMem = 8.GB
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
     baseTime = 2.h
     fasta_name = fasta.simpleName
     chr_sizes = "${fasta_name}.chr_sizes.tsv"

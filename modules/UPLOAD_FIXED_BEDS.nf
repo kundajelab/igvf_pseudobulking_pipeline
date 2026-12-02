@@ -29,6 +29,7 @@ process UPLOAD_FIXED_BEDS {
 
     script:
     baseMem = 4.GB
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
     baseTime = 2.h
     tabular_files_json = "tabular_files.json"
     summary_tsv = "fixed_beds_summary.tsv"

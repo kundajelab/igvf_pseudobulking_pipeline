@@ -22,6 +22,7 @@ process FIND_BAD_BEDS {
 
     script:
     baseMem = 4.GB
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
     baseTime = 2.h
     max_pseudobulks_arg = max_pseudobulks == "" ? "" : "--max-pseudobulks ${max_pseudobulks}"
     """
