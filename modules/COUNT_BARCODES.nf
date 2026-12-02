@@ -101,7 +101,8 @@ process COUNT_UNIQUE_BARCODES {
 // memory, emitting tuples of (fragments_file, num_unique_barcodes, num_kept_fragments).
 // NOTE: the counts have to be captured with the "stdout" qualifier, which yields the whole output as
 // one String, so the process is wrapped to split that single tab-separated line and emit the two
-// counts as Integers.
+// counts as Longs. An Integer would overflow in arithmetic on the counts, such as a time estimate
+// of 23 s per million fragments, for files of a few hundred million fragments.
 workflow COUNT_BARCODES {
     take:
         fragments_files
@@ -114,7 +115,7 @@ workflow COUNT_BARCODES {
                 def (num_unique_barcodes, num_kept_fragments) = counts
                     .trim()
                     .tokenize('\t')
-                    .collect { count -> count as Integer }
+                    .collect { count -> count as Long }
                 [fragments, num_unique_barcodes, num_kept_fragments]
             }
 }

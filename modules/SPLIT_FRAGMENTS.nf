@@ -42,9 +42,8 @@ process SPLIT_FRAGMENTS {
     // compressed fragments file (reading all of it) + 23 s per million kept fragments (sorting and
     // writing them). Kept fragments alone fit poorly: a file whose barcodes are mostly dropped is
     // still slow to read.
-    // NOTE: num_kept_fragments is an Integer, so divide before multiplying, or it overflows.
     baseTime = paddedTime(
-        1.s * (440 + 485 * fragments_file.size() / 2 ** 30 + 23 * (num_kept_fragments / 1e6))
+        1.s * (440 + 485 * fragments_file.size() / 2 ** 30 + 23 * num_kept_fragments / 1e6)
     )
     """
     1>&2 echo "Requested ${task.memory} and ${task.time} to process ${num_unique_barcodes} unique barcodes and ${num_kept_fragments} fragments."
