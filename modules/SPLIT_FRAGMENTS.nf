@@ -1,12 +1,14 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process SPLIT_FRAGMENTS {
     // -in environments with high contention, only use 5 cpus (any more will actually be *SLOWER*)
     // -in environments with low contention, use 8 cpus (finishes in a reasonable amount of time)
     cpus params.split_fragments_parallel ? 8 : 5
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
 
@@ -36,6 +38,7 @@ process SPLIT_FRAGMENTS {
     // barcode strings. Fragment.from_line interns those two strings so that all the fragments in a
     // file share one object per distinct value; without that it measures ~346 bytes instead.
     baseMem = 1.GB + 12.KB * num_unique_barcodes + 200.B * num_kept_fragments
+    baseTime = 2.h
     """
     1>&2 echo "Requested ${task.memory} to process ${num_unique_barcodes} unique barcodes and ${num_kept_fragments} fragments."
     export PYTHON_GIL=0

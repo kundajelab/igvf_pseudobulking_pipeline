@@ -1,11 +1,14 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process IGVF_UPLOAD {
     secret 'IGVF_API_KEY'
     secret 'IGVF_SECRET_KEY'
     cpus 2
-    memory '8 GB'
-    time 24.h  // should be plenty of time, no reason to cheap out here and try to be exact
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/IGVF_PORTAL.yaml"
     container "${dotenv('IGVF_PORTAL_IMAGE')}"
     // A real upload should not be preempted part-way through, so send it to a queue that does not
@@ -37,6 +40,8 @@ process IGVF_UPLOAD {
         tuple path(upload_script), path("${upload_tsvs_dir}/*.tsv"), emit: upload_out
 
     script:
+    baseMem = 8.GB
+    baseTime = 24.h  // should be plenty of time, no reason to cheap out here and try to be exact
     upload_script = "upload.sh"
     upload_tsvs_dir = "upload_tsvs"
     """

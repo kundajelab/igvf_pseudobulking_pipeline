@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // How much memory an ATAC QC file takes once loaded. A TSS matrix .npz is compressed, and loading it
 // expands it to the total size of the arrays inside, which the zip index records, so it is read
@@ -34,6 +34,14 @@ def summarizeQcMemory(atac_qc_files) {
     return 1.MB * ((1536 + largest_analysis_set_qc / 2 ** 20) as long)
 }
 
+// Time for a batch: each pseudobulk should take around one minute. On rare occasions jobs can hang
+// due to the workdir not having files updated, and since there are many of these jobs they are more
+// likely to be affected; a hang now costs a retry of the whole batch, so keep the cap tight. A
+// genuinely slow batch gets twice the time on retry (see retry.nf).
+def summarizeQcTime(manifest) {
+    10.min + 2.min * manifest.size()
+}
+
 // Group a channel of per-pseudobulk tuples of the form
 //   (pseudobulk_id, rna_qc, pseudobulk_counts, frip_per_cell, fragments_per_cell, fragments_in_peaks_per_cell)
 // with an empty list standing in for each missing file, into batches of batch_size pseudobulks for
@@ -65,15 +73,14 @@ def batchPseudobulkQcInputs(qc_inputs_ch, batch_size) {
 // character, so "read" would collapse consecutive tabs and shift the later fields.
 process SUMMARIZE_PSEUDOBULK_QC {
     cpus 1
-    // see summarizeQcMemory for the model, and retry.nf for growing it on retry
-    // NOTE: computed in the directive rather than the script block, so that stub runs get it too.
+    // see summarizeQcMemory and summarizeQcTime for the models, and retry.nf for growing them on retry
+    // NOTE: computed in the directives rather than the script block, so that stub runs get them too.
     memory { oomMemoryOf(task, summarizeQcMemory(atac_qc_files)) }
-    maxRetries { oomMaxRetriesOf(task, summarizeQcMemory(atac_qc_files)) }
-    // Each pseudobulk should take around one minute. On rare occasions jobs can hang due to the workdir
-    // not having files updated, and since there are many of these jobs they are more likely to be
-    // affected; a hang now costs a retry of the whole batch. Time cap scales with attempt so a
-    // genuinely slow task gets room on retry.
-    time { (10.min + 2.min * manifest.size()) * task.attempt }
+    time { retryTimeOf(task, summarizeQcTime(manifest)) }
+    errorStrategy {
+        retryErrorStrategy(task, summarizeQcMemory(atac_qc_files), summarizeQcTime(manifest))
+    }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks",

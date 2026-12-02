@@ -1,11 +1,15 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Use aria2c to download all accession files in parallel
 process DOWNLOAD_ACCESSION_FILES {
     secret 'IGVF_API_KEY'
     secret 'IGVF_SECRET_KEY'
     cpus 1
-    memory '8 GB'
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/IGVF_PORTAL.yaml"
     container "${dotenv('IGVF_PORTAL_IMAGE')}"
     cache "lenient"
@@ -24,6 +28,8 @@ process DOWNLOAD_ACCESSION_FILES {
         path("*.fasta.gz"), optional: true, emit: fasta_files
 
     script:
+    baseMem = 8.GB
+    baseTime = 2.h
     aria2c_input_file = "aria2c_input.txt"
     """
     # get the download URLs (already redirected into S3) for files in each accession, and write to an aria2c input file

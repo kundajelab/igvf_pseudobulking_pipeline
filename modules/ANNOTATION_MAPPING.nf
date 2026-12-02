@@ -1,12 +1,14 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Write the mapping from cell name to annotation that IGVF_UPLOAD needs. It only depends on the
 // metadata, so unlike the rest of the pseudobulking it is made whether or not there is RNA data.
 process ANNOTATION_MAPPING {
     cpus 1
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output",
@@ -26,6 +28,7 @@ process ANNOTATION_MAPPING {
     // memory still retries with more.
     bytesPerInputByte = metadata_file.name.endsWith('.gz') ? 100 : 2
     baseMem = 2.GB + 1.B * bytesPerInputByte * metadata_file.size()
+    baseTime = 2.h
     """
     export PYTHON_GIL=1
     pseudobulk annotation-mapping \

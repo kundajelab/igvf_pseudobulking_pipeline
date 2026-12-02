@@ -60,7 +60,7 @@ run-in-container = {
 }
 lint-nextflow = {
     description = "Lint nextflow pipeline",
-    cmd = "nextflow lint main.nf fix_bad_beds.nf fix_bad_beds.config nextflow.config"
+    cmd = "nextflow lint main.nf fix_bad_beds.nf fix_bad_beds.config nextflow.config && scripts/check-retry-directives.sh"
 }
 lint-scripts = {
     description = "Lint shell scripts",

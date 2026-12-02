@@ -1,11 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process PSEUDOBULK_RNA {
     cpus 16
     memory { oomMemoryOf(task, baseMem) }
-    time 6.h
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     cache "deep"
@@ -43,6 +44,7 @@ process PSEUDOBULK_RNA {
     totalSize = h5ads.collect { h5ad -> h5ad.size() }
         .sort{ s -> -s }.take(Math.min(task.cpus, h5ads.size())).sum()
     baseMem = 1.MB * ((1024 + 7.5 * totalSize / 2 ** 20 + 512 * task.cpus) as long)
+    baseTime = 6.h
     """
     export PYTHON_GIL=1
     pseudobulk pseudobulk-rna \

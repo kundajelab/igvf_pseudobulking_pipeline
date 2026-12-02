@@ -1,10 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process COUNT_UNIQUE_BARCODES {
     cpus 2
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
 
@@ -22,6 +24,7 @@ process COUNT_UNIQUE_BARCODES {
     // awk holds every distinct barcode in the fragments file, and the kept barcodes. Neither is
     // known before reading the files, so start from a fixed estimate and grow on running out.
     baseMem = 2.GB
+    baseTime = 2.h
     // The metadata may or may not be compressed, and bgzip exits non-zero on plain input
     // ("not a compressed file -- ignored") rather than passing it through. awk cannot read it
     // compressed, so decompress it to a file first, and delete that on exit: it can be several GB.
