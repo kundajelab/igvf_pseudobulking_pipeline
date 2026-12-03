@@ -118,13 +118,32 @@ ADDED_METADATA_COLS: Final[dict[str, tuple[str, ...]]] = {
 }
 """Usedful derived columns that are not in the raw annotations file, and their raw dependencies."""
 
-_TEXT_METADATA_COLS: Final[tuple[str, ...]] = (
-    "barcode_sample",
+_TEXT_METADATA_COLS: Final[tuple[str, ...]] = ("barcode_sample",)
+"""Metadata columns that always hold text, whatever their values look like, and are not categorical.
+
+A barcode is on only one row, so barcodes are kept as plain text rather than as a categorical.
+"""
+
+_CATEGORICAL_METADATA_COLS: Final[tuple[str, ...]] = (
     "cell_name",
+    "cell_description",
+    "CL_id",
+    "CL_term_name",
     "subsample",
     "analysis_set_accession",
+    "matrix_file_accession",
+    "fragments_file_accession",
+    "cell_qualifier",
 )
-"""Metadata columns that always hold text, whatever their values look like."""
+"""Metadata columns read as categoricals, with their categories always parsed as text.
+
+These have few distinct values, repeated over many cells. Reading them straight into categoricals
+keeps read_csv from making a Python string for every row, which made loading a metadata file peak
+at several times the memory that the loaded result takes.
+NOTE: these are the columns that have been categorical in the loaded metadata, so downstream code is
+known to handle them as categoricals. matrix_file_accession and fragments_file_accession have not
+been in any annotations file yet, but would have been made categorical too, and nothing reads them.
+"""
 
 METADATA_COLS: Final[tuple[str, ...]] = (
     MANDATORY_METADATA_COLS + OPTIONAL_METADATA_COLS + tuple(ADDED_METADATA_COLS.keys())
@@ -283,8 +302,19 @@ def load_metadata(
     usecols, added_cols = _select_metadata_cols(metadata_loc=metadata_loc, wanted_cols=wanted_cols)
     # read in the TSV
     # NOTE: read the identifying columns as text, so that e.g. cell names that are all numbers are
-    # not parsed as numbers
-    df = read_csv(metadata_loc, usecols=usecols, dtype=dict.fromkeys(_TEXT_METADATA_COLS, str))
+    # not parsed as numbers. Categorical columns are text too: read_csv always parses the
+    # categories of a "category" column as strings.
+    dtype = dict.fromkeys(_TEXT_METADATA_COLS, str) | dict.fromkeys(
+        _CATEGORICAL_METADATA_COLS, "category"
+    )
+    # NOTE: when every column read has a dtype, parse the file in chunks (low_memory=True), which
+    # keeps the parser from holding the text of the whole file at once
+    every_column_typed = usecols is not None and set(usecols) <= dtype.keys()
+    df = read_csv(metadata_loc, usecols=usecols, dtype=dtype, low_memory=every_column_typed)
+    # NOTE: parsing in chunks leaves the categories in the order they were first seen
+    for col_name in _CATEGORICAL_METADATA_COLS:
+        if col_name in df.columns:
+            df[col_name] = _as_sorted_categorical(df[col_name])
     # QC input metadata to ensure it is valid
     # NOTE: before deriving columns, which needs valid values of the columns they are derived from
     _check_metadata(df)
@@ -294,10 +324,6 @@ def load_metadata(
     if wanted_cols is not None:
         # drop the source columns that were only read so that the added ones could be derived
         df = df.loc[:, [col for col in wanted_cols if col in df.columns]]
-    # save space by converting repeat values to categoricals
-    for col_name, col_values in df.items():
-        if col_values.nunique() * 2 < len(col_values):
-            df[col_name] = col_values.astype("category")
     return df
 
 
@@ -335,7 +361,12 @@ def _check_metadata(df: pd.DataFrame) -> None:
         if column not in df.columns:
             continue
         # NOTE: read_csv reads empty fields as missing, but not fields of only whitespace
-        is_empty = df[column].isna() | (df[column].astype(str).str.strip() == "")
+        # NOTE: check each distinct value rather than each row: making a string of every row of a
+        # large metadata file took several GB
+        values = df[column]
+        distinct_values = pd.Series(values.dropna().unique()).astype(str)
+        blank_values = distinct_values[distinct_values.str.strip() == ""]
+        is_empty = values.isna() | values.isin(blank_values)
         if is_empty.any():
             raise ValueError(
                 f"'{column}' column must not be empty, but is empty on {is_empty.sum()} rows"
@@ -414,6 +445,18 @@ def _get_map_to_sanitized(cell_name: pd.Series, *, sanitize_hyphen: bool = True)
     return {cell_names[0]: sanitized_name for sanitized_name, cell_names in reversed_dict.items()}
 
 
+def _as_sorted_categorical(values: pd.Series) -> pd.Series:
+    """Convert values to a categorical with sorted categories, as converting text to one gives.
+
+    Sorting or grouping by a categorical follows the order of its categories, so keep them sorted
+    whichever way the categorical was made: mapping a categorical keeps the order of its categories
+    (e.g. sanitized cell names would follow the unsanitized ones), and parsing in chunks keeps them
+    in the order they were first seen.
+    """
+    categorical = values.astype("category")
+    return categorical.cat.reorder_categories(sorted(categorical.cat.categories))
+
+
 def _add_derived_metadata(metadata_df: pd.DataFrame, added_cols: set[str]) -> None:
     """Update metadata_df in place with the derived columns, including 'pseudobulk_id' if wanted.
 
@@ -430,22 +473,44 @@ def _add_derived_metadata(metadata_df: pd.DataFrame, added_cols: set[str]) -> No
         metadata_df["cell_name"], sanitize_hyphen=False
     )
     # Map cell names to annotations in metadata_df
-    metadata_df["cleaned_cell_name"] = (
-        metadata_df["cell_name"].map(cell_name_to_annotation_dict).astype("category")
+    metadata_df["cleaned_cell_name"] = _as_sorted_categorical(
+        metadata_df["cell_name"].map(cell_name_to_annotation_dict)
     )
     # subsample can have commas in it sometimes, so we need to sanitize that too
     subsample_dict = _get_map_to_sanitized(metadata_df["subsample"])
-    metadata_df["cleaned_subsample"] = (
-        metadata_df["subsample"].map(subsample_dict).astype("category")
+    metadata_df["cleaned_subsample"] = _as_sorted_categorical(
+        metadata_df["subsample"].map(subsample_dict)
     )
     if "pseudobulk_id" in added_cols:
-        # NOTE: concatenate the columns rather than formatting each row with apply, which takes
-        # ~10x as long
-        metadata_df["pseudobulk_id"] = (
-            metadata_df["cleaned_cell_name"].astype(str)
-            + "-"
-            + metadata_df["cleaned_subsample"].astype(str)
-        ).astype("category")
+        metadata_df["pseudobulk_id"] = _join_categoricals(
+            metadata_df["cleaned_cell_name"], metadata_df["cleaned_subsample"], sep="-"
+        )
+
+
+def _join_categoricals(left: pd.Series, right: pd.Series, sep: str) -> pd.Series:
+    """Join two categoricals row by row into a categorical with sorted categories.
+
+    The result is the same as (left.astype(str) + sep + right.astype(str)).astype("category"), but
+    only each distinct pair is joined, and the rows with that pair share the joined string. Making a
+    string for every row of a large metadata file took several GB.
+    """
+    left_codes = left.cat.codes.to_numpy()
+    right_codes = right.cat.codes.to_numpy()
+    if (left_codes < 0).any() or (right_codes < 0).any():
+        # a missing value is joined as "nan" by astype(str), so join every row as that does
+        return (left.astype(str) + sep + right.astype(str)).astype("category")
+    left_categories = left.cat.categories
+    right_categories = right.cat.categories
+    num_right = len(right_categories)
+    pair_codes, pairs = pd.factorize(left_codes.astype(np.int64) * num_right + right_codes)
+    joined = np.array(
+        [
+            f"{left_categories[pair // num_right]}{sep}{right_categories[pair % num_right]}"
+            for pair in pairs
+        ],
+        dtype=object,
+    )
+    return pd.Series(joined[pair_codes], index=left.index).astype("category")
 
 
 def map_barcodes_to_pseudobulks(metadata_df: pd.DataFrame) -> Mapping[Barcode, PseudobulkName]:
@@ -521,15 +586,23 @@ def get_sep_from_path(csv_or_tsv: Path) -> Literal["\t", ","]:
             )
 
 
-def read_csv(path: Path, sep: str | None = None, **kwargs: Any) -> pd.DataFrame:
-    """Read (possibly compressed) CSV or TSV using suffix to determine field separator."""
+def read_csv(
+    path: Path, sep: str | None = None, *, low_memory: bool = False, **kwargs: Any
+) -> pd.DataFrame:
+    """Read (possibly compressed) CSV or TSV using suffix to determine field separator.
+
+    By default the whole file is parsed at once (low_memory=False), so that the type of each column
+    is inferred from all of its values. Pass low_memory=True to parse it in chunks, which takes far
+    less memory, but only when the dtype of every column read is given: otherwise the chunks of a
+    column can be inferred as different types.
+    """
     if sep is None:
         sep = get_sep_from_path(path)
     return pd.read_csv(
         f"{path}",
         sep=sep,
         engine="c",
-        low_memory=False,
+        low_memory=low_memory,
         **kwargs,
     )
 

@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from pseudobulk.utils import load_metadata
+from pseudobulk.utils import _join_categoricals, load_metadata
 
 
 def _write_metadata(tmp_path: Path, barcodes_and_accessions: list[tuple[str, str]]) -> Path:
@@ -119,3 +119,66 @@ def test_load_metadata_without_cells(tmp_path: Path) -> None:
     metadata_df = load_metadata(metadata)
     assert len(metadata_df) == 0
     assert {"pseudobulk_id", "cleaned_cell_name", "cleaned_subsample"} <= set(metadata_df.columns)
+
+
+def test_load_metadata_dtypes(tmp_path: Path) -> None:
+    """The annotation columns are categoricals of text with sorted categories, whatever the values.
+
+    Barcodes are not: each is on only one row.
+    """
+    metadata = tmp_path / "metadata.tsv"
+    pd.DataFrame(
+        {
+            "barcode_sample": ["bc1", "bc2", "bc3"],
+            # few rows, and every value distinct: categorical even so
+            "cell_name": ["T cell", "B cell", "2"],
+            "cell_description": ["t", "b", "two"],
+            "CL_id": ["10", "2", "3"],
+            "CL_term_name": ["T cell", "B cell", "2"],
+            "subsample": ["s1", "s0", "s1"],
+            "analysis_set_accession": ["ACC2", "ACC1", "ACC1"],
+            "matrix_file_accession": ["M1", "M1", "M1"],
+            "fragments_file_accession": ["F1", "F1", "F2"],
+        }
+    ).to_csv(metadata, sep="\t", index=False)
+    metadata_df = load_metadata(metadata)
+    for column in (
+        "cell_name",
+        "cell_description",
+        "CL_id",
+        "CL_term_name",
+        "subsample",
+        "analysis_set_accession",
+        "matrix_file_accession",
+        "fragments_file_accession",
+        "cleaned_cell_name",
+        "cleaned_subsample",
+        "pseudobulk_id",
+    ):
+        values = metadata_df[column]
+        assert isinstance(values.dtype, pd.CategoricalDtype), column
+        categories = list(values.cat.categories)
+        assert all(isinstance(category, str) for category in categories), column
+        assert categories == sorted(categories), column
+    assert not isinstance(metadata_df["barcode_sample"].dtype, pd.CategoricalDtype)
+    # numbers stay text, and in the order they were in the file
+    assert list(metadata_df["CL_id"]) == ["10", "2", "3"]
+    assert list(metadata_df["pseudobulk_id"]) == ["T_cell-s1", "B_cell-s0", "2-s1"]
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        pytest.param(["a", "b", "a", "c"], ["x", "y", "x", "x"], id="repeated_pairs"),
+        pytest.param(["b", "a"], ["y", "x"], id="unsorted"),
+        pytest.param([], [], id="empty"),
+        pytest.param(["a", None, "b"], ["x", "y", None], id="missing"),
+    ],
+)
+def test_join_categoricals(left: list[str | None], right: list[str | None]) -> None:
+    """Joining categoricals gives what joining their text row by row would."""
+    left_values = pd.Series(left, dtype="category", index=range(10, 10 + len(left)))
+    right_values = pd.Series(right, dtype="category", index=left_values.index)
+    expected = (left_values.astype(str) + "-" + right_values.astype(str)).astype("category")
+    joined = _join_categoricals(left_values, right_values, sep="-")
+    pd.testing.assert_series_equal(joined, expected)
