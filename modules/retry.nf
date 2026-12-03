@@ -20,17 +20,18 @@
 // .command.log, and retried only for a reason with budget left:
 // - out of memory: retried with twice the memory, at most params.oom_max_retries times;
 // - out of time: retried with twice the time, at most params.time_max_retries times;
-// - preempted (owners queue only), or vanished (never started, e.g. a wedged node; Slurm executor
-//   only): retried with the same resources, at most params.preemptible_max_retries times.
-// Anything else stops the run, including a job cancelled by hand or by nextflow aborting the run
-// ("CANCELLED ... DUE to SIGNAL Terminated").
+// - cancelled by Slurm (preempted on owners, or killed when a node health check drains its node),
+//   or vanished (never started, e.g. a wedged node): retried with the same resources, at most
+//   params.preemptible_max_retries times. Slurm executor only.
+// Anything else stops the run.
 //
 // Observed endings of .command.log on Sherlock:
 // - out of memory: exit 137 (or 1, see wasOutOfMemory), "Detected N oom_kill event(s)";
 // - time limit, job script exited on nextflow's --signal B:USR2@30: exit 140, no Slurm message;
 // - time limit, job still running: no exit status, "CANCELLED AT ... DUE TO TIME LIMIT";
 // - preempted on owners: exit 143 (sometimes 15), "CANCELLED AT ... DUE TO PREEMPTION";
-// - nextflow aborting the run, or scancel: exit 143, "CANCELLED AT ... DUE to SIGNAL Terminated".
+// - node drained by a health check (e.g. NHC "15-minute load average too high"), nextflow aborting
+//   the run, or scancel: exit 143, "CANCELLED AT ... DUE to SIGNAL Terminated".
 //
 // The budgets need no state carried between attempts: memory and time only ever double from their
 // base, so the log base 2 of how far each has grown counts the retries spent on it, and the rest of
@@ -81,10 +82,10 @@ def slurmReportedTimeLimit(workDir) {
     slurmLogEndContains(workDir, "DUE TO TIME LIMIT")
 }
 
-// Whether Slurm recorded preempting the job in workDir:
-// "*** JOB N ON NODE CANCELLED AT TIME DUE TO PREEMPTION ***".
-def slurmReportedPreemption(workDir) {
-    slurmLogEndContains(workDir, "DUE TO PREEMPTION")
+// Whether Slurm recorded cancelling the job in workDir, for any reason but its time limit:
+// "*** JOB N ON NODE CANCELLED AT TIME DUE TO PREEMPTION ***" or "... DUE to SIGNAL Terminated ***".
+def slurmReportedCancellation(workDir) {
+    slurmLogEndContains(workDir, "CANCELLED AT") && !slurmReportedTimeLimit(workDir)
 }
 
 // Whether the job script in workDir started running: nextflow's wrapper creates .command.begin
@@ -112,12 +113,16 @@ def wasOutOfMemory(exitStatus, workDir) {
     exitStatus in [135, 137] || (exitStatus in [1, 140, 143] && slurmReportedOutOfMemory(workDir))
 }
 
-// Whether an attempt was preempted by Slurm. Usually exit status 143 (SIGTERM), but it has been seen
-// as 15, likely from how apptainer passes on the signal; and a job killed before its script could
-// record anything has no exit status at all. Only Slurm's log message tells a preemption apart from
-// a job cancelled by hand or by nextflow aborting the run, which end the same way.
-def wasPreempted(exitStatus, workDir) {
-    (exitStatus in [15, 143] || noExitStatus(exitStatus)) && slurmReportedPreemption(workDir)
+// Whether an attempt was cancelled by Slurm: preempted, or killed when a node health check drained
+// its node. Usually exit status 143 (SIGTERM), but it has been seen as 15, likely from how apptainer
+// passes on the signal; and a job killed before its script could record anything has no exit
+// status at all.
+// NOTE: a job cancelled by hand, or by nextflow aborting the run, ends the same way, and is counted
+// too. Neither is retried in practice: when nextflow aborts the run (or its own job is cancelled),
+// it kills the remaining tasks without evaluating their errorStrategy, and the runs are stopped by
+// cancelling nextflow, not its tasks. Telling them apart would need sacct ("CANCELLED by <uid>").
+def wasCancelled(exitStatus, workDir) {
+    (exitStatus in [15, 143] || noExitStatus(exitStatus)) && slurmReportedCancellation(workDir)
 }
 
 // Whether an attempt, by its trace record, ran for at least 95% of the time it requested.
@@ -133,19 +138,19 @@ def ranToTimeLimit(trace) {
 // the job script had started (see taskStarted). The local executor instead stops a task that
 // exceeds its time with SIGTERM (143), as does a cancellation by hand, so a 143 only counts when the
 // attempt ran to its time limit (trace: the attempt's trace record). Never when the attempt also ran
-// out of memory or was preempted.
+// out of memory or was cancelled.
 def wasOutOfTime(exitStatus, workDir, trace = null) {
-    !wasOutOfMemory(exitStatus, workDir) && !wasPreempted(exitStatus, workDir) && (
+    !wasOutOfMemory(exitStatus, workDir) && !wasCancelled(exitStatus, workDir) && (
         exitStatus == 140
         || (exitStatus == 143 && ranToTimeLimit(trace))
         || (noExitStatus(exitStatus) && slurmReportedTimeLimit(workDir) && taskStarted(workDir))
     )
 }
 
-// Whether an attempt ended without an exit status and was not preempted or out of time: its node
+// Whether an attempt ended without an exit status and was not cancelled or out of time: its node
 // failed, or it never started (nextflow: "terminated for an unknown reason").
 def vanished(exitStatus, workDir, trace = null) {
-    noExitStatus(exitStatus) && !wasPreempted(exitStatus, workDir)
+    noExitStatus(exitStatus) && !wasCancelled(exitStatus, workDir)
         && !wasOutOfTime(exitStatus, workDir, trace)
 }
 
@@ -212,8 +217,8 @@ def retryErrorStrategy(task, baseMem, baseTime) {
         def atCeiling = task.memory == null || (ceiling && task.memory >= ceiling)
         return !atCeiling && oomRetries < params.oom_max_retries ? "retry" : "terminate"
     }
-    if (wasPreempted(exitStatus, workDir)) {
-        return task.queue == "owners" && sameResourceRetries < params.preemptible_max_retries ?
+    if (wasCancelled(exitStatus, workDir)) {
+        return task.executor != "local" && sameResourceRetries < params.preemptible_max_retries ?
             "retry" :
             "terminate"
     }
