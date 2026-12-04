@@ -63,11 +63,30 @@ process DOWNLOAD_ACCESSION_FILES {
     # - download via at most 16 simultaneous connections per server
     # - download at most 8 files at once
     # - respect the system's open file limit
-    aria2c \
+    # - resume partial files and skip complete ones (--continue), for the reruns below
+    # NOTE: on failure, rerun aria2c a few times after a pause. Sherlock nodes have lost their
+    # route to S3 for minutes at a time ("No route to host"), longer than aria2c's own retries
+    # last, and aria2c exits 1 for that, which the retry policy does not retry. The URLs stay
+    # valid for days, so the same input file is reused.
+    max_attempts=3
+    attempt=1
+    until aria2c \
         --input-file="${aria2c_input_file}" \
         --max-connection-per-server=16 \
         --split=16 \
         --max-concurrent-downloads=8 \
-        --rlimit-nofile \$(ulimit -n)
+        --rlimit-nofile \$(ulimit -n) \
+        --continue=true
+    do
+        status=\$?
+        if (( attempt >= max_attempts )); then
+            1>&2 echo "aria2c failed with exit status \${status} on all \${max_attempts} attempts."
+            exit "\${status}"
+        fi
+        wait_seconds=\$(( 60 * attempt ))
+        1>&2 echo "aria2c failed with exit status \${status} (attempt \${attempt} of \${max_attempts}); retrying in \${wait_seconds} s."
+        sleep "\${wait_seconds}"
+        attempt=\$(( attempt + 1 ))
+    done
     """
 }

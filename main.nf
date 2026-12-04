@@ -67,7 +67,12 @@ def extractAccessions(metadata_path) {
             }
         }
         .unique()
-        .toSortedList { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }
+        // NOTE: sorted by analysis set first, so that each download batch holds both files of its
+        // analysis sets. Sorting by the input accession would put all the named files (IGVFFI...)
+        // in batches of their own, e.g. 16 large fragments files to one task.
+        .toSortedList { a, b ->
+            a[0].tokenize(';').last() <=> b[0].tokenize(';').last() ?: a[1] <=> b[1] ?: a[0] <=> b[0]
+        }
         .map { lines ->
             def conflicts = lines
                 .groupBy { line -> [line[0].tokenize(';').last(), line[1]] }
