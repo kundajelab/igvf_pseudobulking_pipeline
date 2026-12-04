@@ -190,6 +190,7 @@ def test_write_download_entry(connection: PConnection) -> None:
         connection=connection,
         f_out=f_out,
         logger=_LOGGER,
+        url_required=True,
     )
     assert f_out.getvalue() == (
         "https://igvf-public.s3.us-west-2.amazonaws.com/2025/01/01/uuid/IGVFFI0000FFFF.h5ad\n"
@@ -216,6 +217,76 @@ def test_get_url_analysis_set(
         # a file's downloads are named after its file set
         "  out=IGVFDS0000AAAA.bed.gz",
     ]
+
+
+@pytest.mark.parametrize(
+    ("content_type", "expected"),
+    [
+        (ContentType.MATRIX, ["  out=IGVFDS0000ZZZZ.h5ad"]),
+        (ContentType.FRAGMENTS, ["  out=IGVFDS0000ZZZZ.bed.gz"]),
+    ],
+)
+def test_get_url_analysis_set_content_type(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    connection: PConnection,
+    content_type: ContentType,
+    expected: list[str],
+) -> None:
+    """With a content_type, only that file of an analysis set is looked up."""
+    analysis_set = _analysis_set(
+        _file("IGVFFI0000MMMM", "cell by gene matrix"), _file("IGVFFI0000FFFF", "fragments")
+    )
+    seed_record(connection, analysis_set)
+    monkeypatch.setattr(get_url.PConnection, "new", lambda *_a, **_k: connection)
+    output = tmp_path / "aria2c_input.txt"
+    get_url.get_url("IGVFDS0000AAAA;IGVFDS0000ZZZZ", output=output, content_type=content_type)
+    assert output.read_text().splitlines()[1::2] == expected
+
+
+def test_get_url_analysis_set_content_type_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, connection: PConnection
+) -> None:
+    """An analysis set without the requested content type writes no entry rather than failing."""
+    seed_record(connection, _analysis_set(_file("IGVFFI0000FFFF", "fragments")))
+    monkeypatch.setattr(get_url.PConnection, "new", lambda *_a, **_k: connection)
+    output = tmp_path / "aria2c_input.txt"
+    get_url.get_url("IGVFDS0000AAAA", output=output, content_type=ContentType.MATRIX)
+    assert output.read_text() == ""
+
+
+@pytest.mark.parametrize("url_required", [False, True])
+def test_get_url_url_required(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, connection: PConnection, url_required: bool
+) -> None:
+    """A missing file of an analysis set is an error only when a URL is required."""
+    seed_record(connection, _analysis_set(_file("IGVFFI0000FFFF", "fragments")))
+    monkeypatch.setattr(get_url.PConnection, "new", lambda *_a, **_k: connection)
+    output = tmp_path / "aria2c_input.txt"
+    if url_required:
+        with pytest.raises(ValueError, match="Got no cell by gene matrix files"):
+            get_url.get_url("IGVFDS0000AAAA", output=output, url_required=True)
+    else:
+        get_url.get_url("IGVFDS0000AAAA", output=output, url_required=False)
+        assert output.read_text().splitlines()[1::2] == ["  out=IGVFDS0000AAAA.bed.gz"]
+
+
+def test_get_url_file_content_type(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, connection: PConnection
+) -> None:
+    """A file named directly must be of the requested content type."""
+    fragments = _file("IGVFFI0000FFFF", "fragments")
+    seed_record(connection, fragments)
+    monkeypatch.setattr(get_url.PConnection, "new", lambda *_a, **_k: connection)
+    output = tmp_path / "aria2c_input.txt"
+    get_url.get_url(
+        "IGVFFI0000FFFF;IGVFDS0000ZZZZ", output=output, content_type=ContentType.FRAGMENTS
+    )
+    assert output.read_text().splitlines()[1] == "  out=IGVFDS0000ZZZZ.bed.gz"
+    with pytest.raises(ValueError, match="is a fragments file, but a cell by gene matrix file"):
+        get_url.get_url(
+            "IGVFFI0000FFFF;IGVFDS0000ZZZZ", output=output, content_type=ContentType.MATRIX
+        )
 
 
 def test_get_url_file_wrong_format(

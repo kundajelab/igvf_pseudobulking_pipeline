@@ -33,50 +33,57 @@ def groupById(files_channel) {
     return sorted_list
 }
 
-// Get column names present in the metadata file.
-def metadataColumns(metadata_path) {
-    // note: "limit: 1" stops after reading the header line.
-    return file(metadata_path)
-        .splitCsv(sep: '\t', limit: 1)
-        .first()
-        .collect { column -> column.trim() }
-}
-
-// The accessions to fetch files for, as a value channel holding a unique sorted list.
-// matrix_file_accession and fragments_file_accession name individual files, so prefer them when the
-// metadata has them: use both sets when both columns exist, or whichever single one exists.
-// Fall back to analysis_set_accession when neither does, which leaves it to the portal to work out
-// which matrix and fragments files belong to each analysis set.
-// A file accession is paired with its analysis set as "<input>;<output>", because get-url names the
+// The files to fetch, as a value channel holding a unique sorted list of
+// ["<input>;<analysis set>", content type] pairs: one for the matrix and one for the fragments of
+// each analysis set in the metadata. A content type is a get-url ContentType name.
+// - When matrix_file_accession or fragments_file_accession names a file, the input is that file.
+//   That settles which to use when an analysis set has several eligible files (e.g. a fragments
+//   file that had to be filtered, and the filtered one uploaded after it).
+// - When it is blank, or the column is absent, the input is the analysis set itself, and get-url
+//   looks up its one file of that content type on the portal.
+// The input is paired with its analysis set as "<input>;<output>", because get-url names the
 // downloaded file after the output accession. That keeps the "<analysis set>.bed.gz" and
 // "<analysis set>.h5ad" names that SPLIT_FRAGMENTS and split_fragments.py read the accession back
 // out of, and it uses the analysis set this metadata file assigns rather than re-querying the
 // portal for the file's file_set.
+// NOTE: each analysis set must resolve to one input per content type: two would be downloaded to
+// the same name. So it is an error for an analysis set to name two files of one content type, or
+// to name one in some rows and leave it blank in others.
 def extractAccessions(metadata_path) {
-    def columns = metadataColumns(metadata_path)
-    def file_columns = ['matrix_file_accession', 'fragments_file_accession']
-        .findAll { column -> column in columns }
+    def file_columns = [MATRIX: 'matrix_file_accession', FRAGMENTS: 'fragments_file_accession']
     return channel.fromPath(metadata_path)
         .splitCsv(header: true, sep: '\t')
         .flatMap { row ->
             def analysis_set = row.analysis_set_accession?.trim()
-            if (!file_columns) {
-                return [analysis_set]
-            }
             if (!analysis_set) {
                 return []
             }
             // NOTE: coerce to String so the channel carries plain strings rather than GStrings,
             // which hold references to the row they were built from. The value goes on to be
             // interpolated into a shell command line.
-            return file_columns
-                .collect { column -> row[column]?.trim() }
-                .findAll { accession -> accession }
-                .collect { accession -> "${accession};${analysis_set}".toString() }
+            return file_columns.collect { content_type, column ->
+                def file_accession = row[column]?.trim()
+                ["${file_accession ?: analysis_set};${analysis_set}".toString(), content_type]
+            }
         }
-        .filter { accession -> accession }
         .unique()
-        .toSortedList()
+        .toSortedList { a, b -> a[0] <=> b[0] ?: a[1] <=> b[1] }
+        .map { lines ->
+            def conflicts = lines
+                .groupBy { line -> [line[0].tokenize(';').last(), line[1]] }
+                .findAll { _key, inputs -> inputs.size() > 1 }
+                .collect { key, inputs ->
+                    "${key[0]} ${key[1]}: ${inputs.collect { line -> line[0].tokenize(';').first() }.join(', ')}"
+                }
+            if (conflicts) {
+                error(
+                    "Analysis sets must each resolve to one file per content type (a blank file " +
+                    "accession resolves to the analysis set), but in ${metadata_path}:\n" +
+                    conflicts.join('\n')
+                )
+            }
+            lines
+        }
 }
 
 workflow {
@@ -119,14 +126,28 @@ workflow {
     // NOTE: both branches have to be a value channel holding the whole list, not a plain List. The
     // list is consumed with channel operators below (buffer, map), and a plain List has no such
     // methods: passing one through raises "No signature of method: ArrayList.buffer()".
+    // Each item is an [accession, content type] pair (see extractAccessions). Accessions given as a
+    // param have no content type, so an analysis set among them is looked up for both a matrix and
+    // fragments.
     input_accessions = params.accessions == null
         ? extractAccessions(params.metadata_file)
-        : channel.value(params.accessions.split(',').collect { a -> a.trim() }.unique().sort())
+        : channel.value(
+            params.accessions.split(',').collect { a -> a.trim() }.unique().sort()
+                .collect { accession -> [accession, null] }
+        )
 
-    // Download all the raw files for 8 accessions at a time simultaneously. This limit:
+    // Download all the raw files for 8 analysis sets at a time simultaneously: 16 lines, as each
+    // analysis set has one line for its matrix and one for its fragments. This limit:
     // 1) avoids exceeding the time limit on the redirected S3 paths
     // 2) allows downstream processing of the early batches while later batches are still downloading
-    DOWNLOAD_ACCESSION_FILES(input_accessions.flatten().buffer(size: 8, remainder: true), params.igvf_mode)
+    // NOTE: a missing file is not an error for any one download (output_required false): an analysis
+    // set may have only RNA or only ATAC data. The check that each has at least one is below, once
+    // all of the downloads are done.
+    DOWNLOAD_ACCESSION_FILES(
+        input_accessions.flatMap { lines -> lines.collate(16) },
+        params.igvf_mode,
+        false
+    )
 
     // Point to the metadata file
     metadata_file = file(params.metadata_file)
@@ -147,8 +168,8 @@ workflow {
         // extractAccessions pairs a file accession with its analysis set as "<input>;<output>", but
         // the portal lookup wants bare accessions.
         DETERMINE_SPECIES(
-            input_accessions.map { accessions ->
-                accessions.collect { accession -> accession.tokenize(';').first() }.unique()
+            input_accessions.map { lines ->
+                lines.collect { line -> line[0].tokenize(';').first() }.unique()
             },
             params.igvf_mode
         )
@@ -267,9 +288,31 @@ workflow {
     // NOTE: downloaded files are named after the output half of an "<input>;<output>" pair (or after
     // the accession itself when it is bare), so map to that half to match frag_accessions and
     // matrix_accessions, which hold the simple names of the downloaded files.
-    def accessions = input_accessions.map { requested ->
-        requested.collect { accession -> accession.tokenize(';').last() }.unique().sort()
-    }
+    // Every analysis set must have yielded a matrix or fragments file: without either it has nothing
+    // to pseudobulk, and the metadata's cells for it would go missing from the outputs. Only an
+    // "<input>;<output>" pair has a known output name: a bare accession given as a param may be a
+    // file, which is named after its file set.
+    // NOTE: WRITE_SUMMARY takes the checked accessions, so the check always runs before it.
+    def accessions = input_accessions.map { requested -> [requested] }
+        .combine(frag_accessions.map { names -> [names] })
+        .combine(matrix_accessions.map { names -> [names] })
+        .map { requested, frag_names, matrix_names ->
+            def downloaded = (frag_names + matrix_names) as Set
+            def missing = requested
+                .collect { line -> line[0] }
+                .findAll { accession -> accession.contains(';') }
+                .collect { accession -> accession.tokenize(';').last() }
+                .unique()
+                .findAll { analysis_set -> !(analysis_set in downloaded) }
+                .sort()
+            if (missing) {
+                error(
+                    "Found no matrix or fragments files for ${missing.size()} analysis sets: " +
+                    missing.join(', ')
+                )
+            }
+            requested.collect { line -> line[0].tokenize(';').last() }.unique().sort()
+        }
 
     WRITE_SUMMARY(
         metadata_file,

@@ -18,8 +18,9 @@ process DOWNLOAD_ACCESSION_FILES {
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/raw_fragments", pattern: "*.bed.gz", mode: params.publish_mode
 
     input:
-        val(accessions)
+        val(accession_content_types)
         val(igvf_mode)
+        val(output_required)
     output:
         path("*.bed.gz"), optional: true, emit: fragments_files
         path("*.h5ad"), optional: true, emit: counts_matrix_files
@@ -33,18 +34,27 @@ process DOWNLOAD_ACCESSION_FILES {
     // until it asks the Portal, and the number of accessions made no measurable difference.
     baseTime = paddedTime(23.min)
     aria2c_input_file = "aria2c_input.txt"
+    // Each of accession_content_types is an [accession, content type] pair. The content type is a
+    // get-url ContentType name (e.g. MATRIX or FRAGMENTS): only that file is looked up for an
+    // analysis set, and a file named directly must be of that type. With a null content type, an
+    // analysis set is looked up for both a matrix and fragments.
+    // NOTE: each accession is quoted. It may be an "<input>;<output>" tuple, and an unquoted ";"
+    // would end the command rather than being passed through to get-url.
+    url_required = output_required ? "--url-required" : "--no-url-required"
+    get_urls = accession_content_types.collect { accession, content_type ->
+        def content_type_option = content_type ? " --content-type ${content_type}" : ""
+        "igvf-portal get-url \"${accession}\"${content_type_option} ${url_required} " +
+            "--output \"${aria2c_input_file}\" --igvf-mode \"${igvf_mode}\""
+    }.join("\n")
     """
     # get the download URLs (already redirected into S3) for files in each accession, and write to an aria2c input file
-    # NOTE: the accessions must be quoted individually. They may be "<input>;<output>" tuples, and an
-    # unquoted ";" would end the for statement rather than being passed through to get-url.
-    for accession in "${accessions.join('" "')}"; do
-        igvf-portal get-url "\$accession" \
-            --output "${aria2c_input_file}" \
-            --igvf-mode "${igvf_mode}"
-    done
+    touch "${aria2c_input_file}"
+    ${get_urls}
+    # NOTE: finding nothing is not an error here. get-url raises for a missing file when one is
+    # required, and otherwise the workflow checks which analysis sets got no files at all.
     if [[ ! -s "${aria2c_input_file}" ]]; then
         1>&2 echo "Did not find any files to download."
-        exit 1
+        exit 0
     fi
 
     # download the files:

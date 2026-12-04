@@ -80,10 +80,14 @@ def _write_download_entry(
     connection: PConnection,
     f_out: TextIO,
     logger: Logger,
+    url_required: bool,
 ) -> None:
     """Use the specified record to write an aria2c download entry."""
     if record is None:
-        logger.info(f"Got no {content_type.value} files.")
+        if url_required:
+            raise ValueError(f"Got no {content_type.value} files.")
+        else:
+            logger.info(f"Got no {content_type.value} files.")
     else:
         url = connection.get_record_http_url(record)
         logger.info(f"\tGot URL for {content_type.value}: {url}")
@@ -109,6 +113,41 @@ def _get_output_accession(
                     return file_set_record["accession"]
 
 
+def _file_content_type(file_record: IgvfRecord, requested: ContentType | None) -> ContentType:
+    """Get the content type of a file named directly, checking that the pipeline can use it.
+
+    Args:
+        file_record: The file's record.
+        requested: The content type the file was named for, if any. A file named for one content
+            type (e.g. in a metadata file's fragments_file_accession column) must not be downloaded
+            as another.
+    """
+    if file_record["content_type"] not in (
+        ContentType.MATRIX.value,
+        ContentType.FRAGMENTS.value,
+        ContentType.PEAKS.value,
+        ContentType.GENOME_REFERENCE.value,
+    ):
+        raise ValueError(
+            f"Got accession for record with content_type: {file_record['content_type']}"
+        )
+    content_type = ContentType(file_record["content_type"])
+    if requested is not None and content_type != requested:
+        raise ValueError(
+            f"{file_record['accession']} is a {content_type.value} file, but a "
+            f"{requested.value} file was requested."
+        )
+    # Only the format is checked: a file named explicitly is wanted whatever its upload_status
+    # (fix_bad_beds.nf downloads BEDs that failed validation).
+    if file_record.get("file_format") not in content_type.file_formats:
+        raise ValueError(
+            f"{file_record['accession']} is a {content_type.value} file in format "
+            f"{file_record.get('file_format')}, but only "
+            f"{', '.join(sorted(content_type.file_formats))} can be used."
+        )
+    return content_type
+
+
 def get_url(
     accession: str,
     *,
@@ -117,6 +156,8 @@ def get_url(
     igvf_mode: IgvfMode = IgvfMode.prod,
     multiple_records_action: MultipleRecordsAction = MultipleRecordsAction.KEEP_UNFILTERED,
     accession_delimiter: str = ";",
+    content_type: ContentType | None = None,
+    url_required: bool = False,
 ) -> None:
     """Get download URLs for RNA matrices, fragments, peaks, and reference FASTAs.
 
@@ -139,11 +180,16 @@ def get_url(
         output: File to write URLs to. If "-", write to stdout.
         igvf_mode: Which IGVF server to use: "prod" or "staging"
         multiple_records_action: If more than one matrix/fragments files are found:
-          if KEEP_FILTERED, keep filtered records
-          if KEEP_UNFILTERED, keep unfiltered records
-          if RAISE, raise an exception if there are multiple records
-          If only one record is found, keep it regardless of this setting.
+            if KEEP_FILTERED, keep filtered records
+            if KEEP_UNFILTERED, keep unfiltered records
+            if RAISE, raise an exception if there are multiple records
+            If only one record is found, keep it regardless of this setting.
         accession_delimiter: use this character to try to split accessions into input/output tuples
+        content_type: If specified and the accession is for an AnalysisSet, only records with this
+            content_type will be selected. If the accession is for a file, it must have this
+            content_type.
+        url_required: If True, then if a record cannot be found then raise an exception. If False
+            then log a warning message.
     """
     utils.check_access_keys()
     logger = utils.get_logger_from_file(__file__)
@@ -166,56 +212,44 @@ def get_url(
         if "AnalysisSet" in input_record["@type"]:
             if output_accession is None:
                 output_accession = input_record["accession"]
-            # lookup matrices and fragments from portal
-            for content_type in (ContentType.MATRIX, ContentType.FRAGMENTS):
+            # lookup matrices and fragments from portal unless content_type is specified
+            content_types = (
+                (ContentType.MATRIX, ContentType.FRAGMENTS)
+                if content_type is None
+                else (content_type,)
+            )
+            for download_content_type in content_types:
                 record = _get_content_type_record(
                     analysis_set_record=input_record,
-                    content_type=content_type,
+                    content_type=download_content_type,
                     multiple_records_action=multiple_records_action,
                     connection=connection,
                     logger=logger,
                 )
                 _write_download_entry(
                     record=record,
-                    content_type=content_type,
+                    content_type=download_content_type,
                     accession=output_accession,
                     connection=connection,
                     f_out=f_out,
                     logger=logger,
+                    url_required=url_required,
                 )
         elif "content_type" in input_record:
-            if input_record["content_type"] in (
-                ContentType.MATRIX.value,
-                ContentType.FRAGMENTS.value,
-                ContentType.PEAKS.value,
-                ContentType.GENOME_REFERENCE.value,
-            ):
-                content_type = ContentType(input_record["content_type"])
-                # Only the format is checked: a file named explicitly is wanted whatever its
-                # upload_status (fix_bad_beds.nf downloads BEDs that failed validation).
-                if input_record.get("file_format") not in content_type.file_formats:
-                    raise ValueError(
-                        f"{input_record['accession']} is a {content_type.value} file in format "
-                        f"{input_record.get('file_format')}, but only "
-                        f"{', '.join(sorted(content_type.file_formats))} can be used."
-                    )
-                if output_accession is None:
-                    output_accession = _get_output_accession(
-                        input_record, content_type=content_type, connection=connection
-                    )
-
-                _write_download_entry(
-                    record=input_record,
-                    content_type=content_type,
-                    accession=output_accession,
-                    connection=connection,
-                    f_out=f_out,
-                    logger=logger,
+            file_content_type = _file_content_type(input_record, requested=content_type)
+            if output_accession is None:
+                output_accession = _get_output_accession(
+                    input_record, content_type=file_content_type, connection=connection
                 )
-            else:
-                raise ValueError(
-                    f"Got accession for record with content_type: {input_record['content_type']}"
-                )
+            _write_download_entry(
+                record=input_record,
+                content_type=file_content_type,
+                accession=output_accession,
+                connection=connection,
+                f_out=f_out,
+                logger=logger,
+                url_required=url_required,
+            )
         else:
             raise ValueError(
                 f"Got accession for record with @type: {input_record.get('@type')} that does not "
