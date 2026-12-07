@@ -235,10 +235,13 @@ class GenUploadConfig:
 
     def _lookup_aligned_refs(self, accession: AccessionId) -> list[PortalId]:
         """Get reference files for an aligned file (e.g. matrix or fragments file) accession ID."""
-        return [
-            rec if isinstance(rec, str) else rec["@id"]
-            for rec in self.lookup_record(accession, frame="object")["reference_files"]
-        ]
+        try:
+            return [
+                rec if isinstance(rec, str) else rec["@id"]
+                for rec in self.lookup_record(accession, frame="object")["reference_files"]
+            ]
+        except KeyError as key_error:
+            raise ValueError(f"{accession} has no 'reference_files'") from key_error
 
     @cached_property
     def reference_ids(self) -> set[PortalId]:

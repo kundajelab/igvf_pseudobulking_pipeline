@@ -1,5 +1,5 @@
 import dataclasses
-from typing import Literal, NewType, NotRequired, TypedDict, cast
+from typing import Literal, NewType, NotRequired, TypedDict
 
 PseudobulkId = NewType("PseudobulkId", str)
 
@@ -127,9 +127,21 @@ class AnnotationAccessions:
             analysis_set_accession=AccessionId(analysis_set_accession),
             cell_name=CellType(cell_name),
             subsample=SampleId(subsample),
-            matrix_file_accession=cast(AccessionId | None, row.get("matrix_file_accession")),
-            fragments_file_accession=cast(AccessionId | None, row.get("fragments_file_accession")),
+            matrix_file_accession=_optional_accession(row.get("matrix_file_accession")),
+            fragments_file_accession=_optional_accession(row.get("fragments_file_accession")),
         )
+
+
+def _optional_accession(value: str | None) -> AccessionId | None:
+    """Get an accession from a metadata cell, or None if the column is absent or the cell is blank.
+
+    NOTE: csv.DictReader reads a blank cell as "", which is not None: it would be taken as a file
+    accession that was named, and looking it up fetches some other record (e.g. the Portal's home
+    page) rather than the analysis set's own file.
+    """
+    if value is None or not value.strip():
+        return None
+    return AccessionId(value.strip())
 
 
 PseudobulkTrackerRow = TypedDict(
