@@ -452,7 +452,10 @@ class GenUploadConfig:
                     f"{output_category}."
                 )
         if derived_from_ids is None or len(derived_from_ids) == 0:
-            raise ValueError(f"Unable to find derived_from for analysis_step {analysis_step}")
+            raise ValueError(
+                f"Unable to find derived_from for {upload_path} in {analysis_step} from file set "
+                f"{file_set_alias}"
+            )
         return derived_from_ids
 
     @cached_property
