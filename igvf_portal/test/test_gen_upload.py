@@ -9,12 +9,12 @@ import pytest
 
 from igvf_portal import utils
 from igvf_portal.connection import PConnection
-from igvf_portal.enums import OutputCategory
+from igvf_portal.enums import AnalysisStep, ContentType, OutputCategory
 from igvf_portal.gen_upload_config import GenUploadConfig
 from igvf_portal.igvf_uploads import IgvfDocument, IgvfPseudobulk
 from igvf_portal.parallel_logger import ParallelLogger
 from igvf_portal.tools import register
-from igvf_portal.types import IgvfRecord, PseudobulkId, UploadRow
+from igvf_portal.types import Alias, IgvfRecord, PseudobulkId, UploadRow
 from igvf_portal.upload_state import UploadState
 
 from .conftest import FAKE_SCHEMA, seed_record
@@ -227,3 +227,140 @@ def test_written_tsv_round_trips_through_register(
         'igvf-portal register $dry_run_arg --igvf-mode "$igvf_mode" --profile-id tabular_file'
         ' --infile "upload_tsvs/tabular_file.0.tsv" --log-level "info"'
     )
+
+
+def _seed_file(
+    connection: PConnection, accession: str, content_type: ContentType, file_set: str
+) -> IgvfRecord:
+    """Seed a file's object-frame record and return its embedded record for its file set."""
+    kind = "matrix" if content_type == ContentType.MATRIX else "fragments"
+    file_id = f"/{kind}-files/{accession}/"
+    seed_record(
+        connection,
+        cast(IgvfRecord, {"@id": file_id, "accession": accession, "file_set": file_set}),
+        frame="object",
+    )
+    return cast(
+        IgvfRecord,
+        {
+            "@id": file_id,
+            "accession": accession,
+            "content_type": content_type.value,
+            "file_format": "h5ad" if content_type == ContentType.MATRIX else "tsv",
+            "status": "released",
+        },
+    )
+
+
+def _seed_analysis_set(connection: PConnection, accession: str, files: list[IgvfRecord]) -> None:
+    seed_record(
+        connection,
+        cast(
+            IgvfRecord,
+            {
+                "@id": f"/analysis-sets/{accession}/",
+                "accession": accession,
+                "aliases": [],
+                "files": files,
+            },
+        ),
+    )
+
+
+@pytest.fixture
+def named_file_config(tmp_path: Path, connection: PConnection) -> GenUploadConfig:
+    """Two metadata rows: AAAA names fragments hosted in BBBB, which has its own files too."""
+    set_a, set_b = "/analysis-sets/IGVFDS0000AAAA/", "/analysis-sets/IGVFDS0000BBBB/"
+    _seed_analysis_set(connection, "IGVFDS0000PPPP", [])  # principal set, no annotations file
+    _seed_analysis_set(
+        connection,
+        "IGVFDS0000AAAA",
+        [
+            _seed_file(connection, "IGVFFI0000MAAA", ContentType.MATRIX, set_a),
+            # superseded by the named fragments file in BBBB
+            _seed_file(connection, "IGVFFI0000FAAA", ContentType.FRAGMENTS, set_a),
+        ],
+    )
+    _seed_analysis_set(
+        connection,
+        "IGVFDS0000BBBB",
+        [
+            _seed_file(connection, "IGVFFI0000MBBB", ContentType.MATRIX, set_b),
+            _seed_file(connection, "IGVFFI0000FBBB", ContentType.FRAGMENTS, set_b),
+            _seed_file(connection, "IGVFFI0000FNEW", ContentType.FRAGMENTS, set_b),
+        ],
+    )
+    metadata = tmp_path / "metadata.tsv"
+    metadata.write_text(
+        "analysis_set_accession\tcell_name\tsubsample\tmatrix_file_accession\t"
+        "fragments_file_accession\n"
+        "IGVFDS0000AAAA\tnaive T cell\tIGVFSM0000AAAA\t\tIGVFFI0000FNEW\n"
+        "IGVFDS0000BBBB\tnaive T cell\tIGVFSM0000BBBB\t\tIGVFFI0000FBBB\n"
+    )
+    annotations = _write_annotations(
+        tmp_path / "annotations.tsv",
+        [
+            _annotation("naive_T_cell-a", subsample="IGVFSM0000AAAA"),
+            _annotation("naive_T_cell-b", subsample="IGVFSM0000BBBB"),
+        ],
+    )
+    return GenUploadConfig(
+        basedir=tmp_path,
+        input_file_sets="IGVFDS0000PPPP",
+        connection=connection,
+        metadata_path=metadata,
+        annotations_path=annotations,
+        logger=ParallelLogger.new(utils.get_logger("test-gen-upload", level=logging.INFO)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("analysis_step", "output_category", "upload_path", "expected"),
+    [
+        # a named file hosted in another row's set must not bring that row's files with it
+        (
+            AnalysisStep.PSEUDOBULK_ATAC_SEQ,
+            OutputCategory.PSEUDOBULK,
+            "pseudobulks/naive_T_cell-a/fragments.tsv.gz",
+            ["/fragments-files/IGVFFI0000FNEW/"],
+        ),
+        (
+            AnalysisStep.PSEUDOBULK_RNA_SEQ,
+            OutputCategory.PSEUDOBULK,
+            "pseudobulks/naive_T_cell-a/matrix.h5ad",
+            ["/matrix-files/IGVFFI0000MAAA/"],
+        ),
+        (
+            AnalysisStep.PSEUDOBULK_ATAC_SEQ,
+            OutputCategory.PSEUDOBULK,
+            "pseudobulks/naive_T_cell-b/fragments.tsv.gz",
+            ["/fragments-files/IGVFFI0000FBBB/"],
+        ),
+        (
+            AnalysisStep.PSEUDOBULK_RNA_SEQ,
+            OutputCategory.PSEUDOBULK,
+            "pseudobulks/naive_T_cell-b/matrix.h5ad",
+            ["/matrix-files/IGVFFI0000MBBB/"],
+        ),
+        (
+            AnalysisStep.QC,
+            OutputCategory.INTERMEDIATE,
+            "analysis_accession_qc_reports/IGVFDS0000AAAA_per_cell_qc.tsv.gz",
+            ["/fragments-files/IGVFFI0000FNEW/", "/matrix-files/IGVFFI0000MAAA/"],
+        ),
+    ],
+)
+def test_derived_from_named_files(
+    named_file_config: GenUploadConfig,
+    analysis_step: AnalysisStep,
+    output_category: OutputCategory,
+    upload_path: str,
+    expected: list[str],
+) -> None:
+    derived_from = named_file_config.derived_from(
+        analysis_step=analysis_step,
+        output_category=output_category,
+        file_set_alias=Alias("anshul-kundaje:pseudobulks"),
+        upload_path=named_file_config.basedir / upload_path,
+    )
+    assert derived_from == expected

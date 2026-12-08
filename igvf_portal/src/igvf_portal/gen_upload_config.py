@@ -424,6 +424,41 @@ class GenUploadConfig:
         """Get mapping from input file_set ID to set of input matrix IDs."""
         return self._collect_portal_ids_by_file_set(self.input_matrices_portal_ids)
 
+    def _pseudobulk_input_ids(
+        self, annotations_row: AnnotationRow, content_type: ContentType
+    ) -> set[PortalId]:
+        """Get the Portal IDs of the matrix or fragments files a pseudobulk was made from.
+
+        With metadata, these are the files of the metadata rows for the pseudobulk's cell_name and
+        subsample. Without it, they are the pipeline's input files hosted in the pseudobulk's input
+        file sets.
+        NOTE: with metadata, the input file sets must not be used: a file named in the metadata may
+        be hosted in a file set that also hosts another row's files, which would then be included.
+        """
+        if self.filled_input_accessions is None:
+            file_set_portal_ids = (
+                self.file_set_fragments_portal_ids
+                if content_type == ContentType.FRAGMENTS
+                else self.file_set_matrices_portal_ids
+            )
+            return {
+                portal_id
+                for file_set in self.get_input_file_sets(annotations_row)
+                for portal_id in file_set_portal_ids.get(file_set, [])
+            }
+        return {
+            self.lookup_record(accession, frame="object")["@id"]
+            for row in self.filled_input_accessions
+            if row.cell_name == annotations_row["cell_name"]
+            and row.subsample == annotations_row["subsample"]
+            for accession in (
+                row.fragments_file_accession
+                if content_type == ContentType.FRAGMENTS
+                else row.matrix_file_accession,
+            )
+            if accession is not None
+        }
+
     def derived_from(
         self,
         analysis_step: AnalysisStep,
@@ -449,19 +484,11 @@ class GenUploadConfig:
         match analysis_step, output_category:
             case AnalysisStep.PSEUDOBULK_ATAC_SEQ, OutputCategory.PSEUDOBULK:
                 annotations_row = self.get_annotations_row(pseudobulk_path=upload_path)
-                input_ids = {
-                    portal_id
-                    for file_set in self.get_input_file_sets(annotations_row)
-                    for portal_id in self.file_set_fragments_portal_ids.get(file_set, [])
-                }
+                input_ids = self._pseudobulk_input_ids(annotations_row, ContentType.FRAGMENTS)
                 derived_from_ids = sorted(input_ids | annotations_id_list)
             case AnalysisStep.PSEUDOBULK_RNA_SEQ, OutputCategory.PSEUDOBULK:
                 annotations_row = self.get_annotations_row(pseudobulk_path=upload_path)
-                input_ids = {
-                    portal_id
-                    for file_set in self.get_input_file_sets(annotations_row)
-                    for portal_id in self.file_set_matrices_portal_ids.get(file_set, [])
-                }
+                input_ids = self._pseudobulk_input_ids(annotations_row, ContentType.MATRIX)
                 derived_from_ids = sorted(input_ids | annotations_id_list)
             case AnalysisStep.PEAK_CALLING, OutputCategory.PSEUDOBULK:
                 # peak calling depends on all the ATAC_SEQ pseudobulks in the same pseudobulk file
