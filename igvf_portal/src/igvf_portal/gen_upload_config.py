@@ -8,10 +8,10 @@ from collections.abc import (
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, cast, overload
 
 from igvf_portal import VERSION, utils
-from igvf_portal.connection import PConnection
+from igvf_portal.connection import PConnection, local_accession
 from igvf_portal.enums import (
     AnalysisStep,
     ContentType,
@@ -48,9 +48,9 @@ class GenUploadConfig:
     metadata_path: Path | None = None
     annotations_path: Path | None = None
     logger: ParallelLogger
-    _content_accessions: dict[tuple[AccessionId | PortalId, ContentType], set[AccessionId]] = (
-        dataclasses.field(default_factory=dict)
-    )
+    _content_accessions: dict[
+        tuple[AccessionId | PortalId, ContentType, bool], set[AccessionId]
+    ] = dataclasses.field(default_factory=dict)
     step_1_aliases: defaultdict[Alias, list[Alias]] = dataclasses.field(
         default_factory=lambda: defaultdict(list)
     )
@@ -94,18 +94,80 @@ class GenUploadConfig:
             f"'igvf_pseudobulking_pipeline-v{VERSION}'"
         )
 
+    @overload
+    def _ensure_accession(self, obj_id: None) -> None: ...
+
+    @overload
+    def _ensure_accession(self, obj_id: AccessionId | PortalId | Alias) -> AccessionId: ...
+
+    def _ensure_accession(
+        self, obj_id: AccessionId | PortalId | Alias | None
+    ) -> AccessionId | None:
+        """Ensure that an object ID is an AccessionId (or None)."""
+        return (
+            None
+            if obj_id is None
+            else local_accession(obj_id)
+            or self.connection.lookup_record(obj_id, frame="object")["accession"]
+        )
+
+    def _ensure_accession_ids(
+        self, annotation_accessions: AnnotationAccessions
+    ) -> AnnotationAccessions:
+        """Ensure that all the IDs in AnnotationAccessions are AccessionIds."""
+        return AnnotationAccessions(
+            analysis_set_accession=self._ensure_accession(
+                annotation_accessions.analysis_set_accession
+            ),
+            cell_name=annotation_accessions.cell_name,
+            subsample=annotation_accessions.subsample,
+            matrix_file_accession=self._ensure_accession(
+                annotation_accessions.matrix_file_accession
+            ),
+            fragments_file_accession=self._ensure_accession(
+                annotation_accessions.fragments_file_accession
+            ),
+        )
+
     @cached_property
     def input_accessions(self) -> frozenset[AnnotationAccessions] | None:
         """Get AnnotationAccessions objects from input metadata TSV."""
         if self.metadata_path is None:
             return None
-
         return frozenset(
-            AnnotationAccessions.from_csv_row(row)
+            self._ensure_accession_ids(AnnotationAccessions.from_csv_row(row))
             for row in utils.iter_csv_rows(
                 csv_path=self.metadata_path,
                 required_columns=("analysis_set_accession",),
             )
+        )
+
+    @cached_property
+    def filled_input_accessions(self) -> frozenset[AnnotationAccessions] | None:
+        """Get input_accessions, then fill out matrix and fragment accessions if they are None."""
+        if self.input_accessions is None:
+            return None
+
+        def _fill(_ia: AnnotationAccessions, _c: ContentType) -> AccessionId | None:
+            _id = self._get_content_type_accession(_ia, _c, check_input_for=False)
+            if len(_id) == 0:
+                return None
+            elif len(_id) == 1:
+                return next(iter(_id))
+            else:
+                raise ValueError(
+                    f"Got multiple files of type {_c} for analysis set {_ia.analysis_set_accession}"
+                )
+
+        return frozenset(
+            AnnotationAccessions(
+                analysis_set_accession=ia.analysis_set_accession,
+                cell_name=ia.cell_name,
+                subsample=ia.subsample,
+                matrix_file_accession=_fill(ia, ContentType.MATRIX),
+                fragments_file_accession=_fill(ia, ContentType.FRAGMENTS),
+            )
+            for ia in self.input_accessions
         )
 
     @cached_property
@@ -146,12 +208,13 @@ class GenUploadConfig:
         self,
         analysis_set_accession: AccessionId | PortalId,
         content_type: ContentType,
+        check_input_for: bool = True,
     ) -> set[AccessionId]:
         """Query portal for all input files to specified analysis set of specified ContentType.
 
-        If there are no such files, check intermediate analysis sets.
+        If there are no such files and check_input_for is True, check intermediate analysis sets.
         """
-        key = (analysis_set_accession, content_type)
+        key = (analysis_set_accession, content_type, check_input_for)
         if key in self._content_accessions:
             return self._content_accessions[key]
         file_accessions = {
@@ -159,7 +222,7 @@ class GenUploadConfig:
             for input_file in self.lookup_record(analysis_set_accession)["files"]
             if content_type.is_wanted(input_file)
         }
-        if len(file_accessions) == 0:
+        if check_input_for and len(file_accessions) == 0:
             # didn't find any references for this analysis set, find references for analysis sets
             # listed in "input_for"
             input_for = self.lookup_record(analysis_set_accession).get("input_for", None)
@@ -181,7 +244,10 @@ class GenUploadConfig:
         return file_accessions
 
     def _get_content_type_accession(
-        self, input_accession: AnnotationAccessions, content_type: ContentType
+        self,
+        input_accession: AnnotationAccessions,
+        content_type: ContentType,
+        check_input_for: bool = True,
     ) -> set[AccessionId]:
         """For a given AnnotationAccessions, get the input files of the requested ContentType."""
         match content_type:
@@ -196,6 +262,7 @@ class GenUploadConfig:
             return self._lookup_content_accessions(
                 input_accession.analysis_set_accession,
                 content_type=content_type,
+                check_input_for=check_input_for,
             )
         else:
             return {accession_id}
@@ -418,21 +485,44 @@ class GenUploadConfig:
                 # this is an accession QC file,  only take the derived_from_ids that are in the
                 # input accession
                 analysis_set_accession = AccessionId(upload_path.name.split("_", 1)[0])
-                analysis_set_id = self.lookup_record(analysis_set_accession, frame="object")["@id"]
-                derived_from_ids = sorted(
-                    {
+                annotation_accessions = (
+                    None
+                    if self.filled_input_accessions is None
+                    else next(
+                        (
+                            row
+                            for row in self.filled_input_accessions
+                            if row.analysis_set_accession == analysis_set_accession
+                        ),
+                        None,
+                    )
+                )
+                if annotation_accessions is None:
+                    analysis_set_id = self.lookup_record(analysis_set_accession, frame="object")[
+                        "@id"
+                    ]
+                    aligned_ids = {
                         input_id
                         for input_ids in (
-                            self.input_fragments_portal_ids,
                             self.input_matrices_portal_ids,
-                            annotations_id_list,
+                            self.input_fragments_portal_ids,
                         )
                         if input_ids is not None
                         for input_id in input_ids
                         if self.lookup_record(input_id, frame="object")["file_set"]
                         == analysis_set_id
                     }
-                )
+                else:
+                    aligned_ids = {
+                        self.lookup_record(_id, frame="object")["@id"]
+                        for _id in (
+                            annotation_accessions.matrix_file_accession,
+                            annotation_accessions.fragments_file_accession,
+                        )
+                        if _id is not None
+                    }
+                derived_from_ids = sorted(aligned_ids | annotations_id_list)
+
             case AnalysisStep.QC, OutputCategory.PRINCIPAL:
                 derived_from_ids = sorted(
                     {
