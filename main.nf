@@ -110,7 +110,7 @@ workflow {
             "  tasks:    ${workflow.stats.succeedCount} succeeded, ${workflow.stats.cachedCount} cached, " +
                 "${workflow.stats.failedCount} failed, ${workflow.stats.ignoredCount} ignored",
             "  exit:     ${workflow.exitStatus}",
-            "  output:   ${params.workspace}/${params.principal_analysis?.replace(",", "-")}/output",
+            "  output:   ${params.publish_root}/${params.principal_analysis?.replace(",", "-")}/output",
             rule,
         ]
         // NOTE: deliberately no workflow.errorMessage here. process.shell sets -x, so for a failed

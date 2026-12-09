@@ -11,6 +11,8 @@ queue="owners"
 partition="normal"
 profile="$(scripts/get-default-profile.sh)"
 workspace="$(scripts/get-default-workspace.sh)"
+# NOTE: empty until the arguments are parsed, since it defaults to the workspace when $OAK is unset
+publish_root=""
 mode="prod"
 igvf_dry_run="true"
 
@@ -29,7 +31,11 @@ ARGS:
     -p|--profile: Use comma-separated nextflow profiles. Defaults to inferred from environment ($profile)
     -P|--partition: Partition to run non-preemptible jobs on. Default: $partition
     -q|--queue: If running via SLURM, use this queue. Default: $queue
-    -w|--workspace: Where to output files. Defaults to inferred from environment ($workspace)
+    -w|--workspace: Where to put the work dir, downloads, and nextflow's own files. Defaults to inferred from
+      environment ($workspace)
+    -o|--output: Publish outputs, trace files, the metadata file, and the nextflow logs here, in a folder per
+      principal analysis. If it is not the workspace, outputs are copied rather than symlinked. Defaults to
+      inferred from environment ($(scripts/get-default-publish-root.sh "<workspace>"))
     -a|--principal-analysis: Specify the accession of the principal analysis set
     -m|--mode: Specify IGVF server: "prod or "staging" ($mode)
     --dry-run/--no-dry-run: Turn on/off igvf_dry_run. With dry-run *on* no changes to the IGVF portal are made.
@@ -50,6 +56,10 @@ while [[ "$#" -ge 1 ]]; do
             ;;
         "-w" | "--workspace")
             workspace="$2"
+            shift 2
+            ;;
+        "-o" | "--output")
+            publish_root="$2"
             shift 2
             ;;
         "-q" | "--queue")
@@ -98,10 +108,16 @@ while [[ "$#" -ge 1 ]]; do
     esac
 done
 
+if [[ -z "$publish_root" ]]; then
+    publish_root="$(scripts/get-default-publish-root.sh "$workspace")"
+fi
 # Make the workspace absolute: nextflow is launched from inside the run folder, where a relative
 # workspace would resolve to a nested copy of itself.
 if [[ "$workspace" != /* ]]; then
     workspace="$caller_dir/$workspace"
+fi
+if [[ "$publish_root" != /* ]]; then
+    publish_root="$caller_dir/$publish_root"
 fi
 
 pushd "$repo_dir" &> /dev/null
@@ -159,7 +175,18 @@ else
     fi
 fi
 
-# move to the output folder for this workflow so that nextflow logs and folder are stored there
+# Publish outside the workspace if requested. A symlink there would point into the work dir, which
+# is removed once the run is done with, so copy instead.
+publish_folder="$publish_root/${principal_analysis//,/-}"
+publish_args=()
+if [[ "$publish_folder" != "$run_folder" ]]; then
+    mkdir -p "$publish_folder"
+    cp -p "$metadata_file" "$publish_folder/"
+    # NOTE: before the passed-through nextflow args, so those can override them
+    publish_args=(--publish_root "$publish_root" --publish_mode copy)
+fi
+
+# move to the run folder for this workflow so that nextflow logs and folder are stored there
 pushd "$run_folder" &> /dev/null
 
 nextflow run "$repo_dir/main.nf" \
@@ -171,4 +198,13 @@ nextflow run "$repo_dir/main.nf" \
     -profile "$profile" \
     --igvf_mode "$mode" \
     --igvf_dry_run "$igvf_dry_run" \
-    "${@}"
+    ${publish_args[@]+"${publish_args[@]}"} \
+    "${@}" \
+|| status=$?
+
+# Keep the nextflow logs with the outputs, whether or not the run succeeded. They are only complete
+# once nextflow has exited.
+if [[ "$publish_folder" != "$run_folder" ]]; then
+    cp -p "$run_folder"/.nextflow.log* "$publish_folder/"
+fi
+exit "${status:-0}"

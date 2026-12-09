@@ -14,12 +14,17 @@ process IGVF_UPLOAD {
     // A real upload should not be preempted part-way through, so send it to a queue that does not
     // preempt; a dry run only checks schema compliance and can take the usual queue.
     queue { dry_run ? params.slurm_queue : params.non_preemptable_queue }
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/",
         pattern: "${upload_script}",
         mode: params.publish_mode
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/",
         pattern: "${upload_tsvs_dir}/*.tsv",
         mode: params.publish_mode
+    // Always link upload.sh from the run folder in the workspace too, so re-upload-results.sh can
+    // find this task's work dir, where the upload's inputs are staged, wherever outputs are published.
+    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/igvf_upload/",
+        pattern: "${upload_script}",
+        mode: "symlink"
 
     input:
         tuple val(principal_analysis), val(dry_run), val(igvf_mode)

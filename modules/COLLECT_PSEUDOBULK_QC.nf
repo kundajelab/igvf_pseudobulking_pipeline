@@ -9,7 +9,7 @@ process COLLECT_PSEUDOBULK_QC {
     maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/",
         pattern: "${pseudobulk_qc}",
         mode: params.publish_mode
 
