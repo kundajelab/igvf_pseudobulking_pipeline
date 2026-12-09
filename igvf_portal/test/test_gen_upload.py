@@ -269,8 +269,13 @@ def _seed_analysis_set(connection: PConnection, accession: str, files: list[Igvf
 
 @pytest.fixture
 def named_file_config(tmp_path: Path, connection: PConnection) -> GenUploadConfig:
-    """Two metadata rows: AAAA names fragments hosted in BBBB, which has its own files too."""
+    """Metadata rows whose named files are hosted in other rows' analysis sets.
+
+    AAAA names fragments hosted in BBBB, which has its own files too. CCCC has no matrix and names
+    fragments hosted in BBBB, so the pseudobulk uses nothing from CCCC.
+    """
     set_a, set_b = "/analysis-sets/IGVFDS0000AAAA/", "/analysis-sets/IGVFDS0000BBBB/"
+    set_c = "/analysis-sets/IGVFDS0000CCCC/"
     _seed_analysis_set(connection, "IGVFDS0000PPPP", [])  # principal set, no annotations file
     _seed_analysis_set(
         connection,
@@ -290,18 +295,28 @@ def named_file_config(tmp_path: Path, connection: PConnection) -> GenUploadConfi
             _seed_file(connection, "IGVFFI0000FNEW", ContentType.FRAGMENTS, set_b),
         ],
     )
+    _seed_analysis_set(
+        connection,
+        "IGVFDS0000CCCC",
+        [
+            # superseded by the named fragments file in BBBB
+            _seed_file(connection, "IGVFFI0000FCCC", ContentType.FRAGMENTS, set_c),
+        ],
+    )
     metadata = tmp_path / "metadata.tsv"
     metadata.write_text(
         "analysis_set_accession\tcell_name\tsubsample\tmatrix_file_accession\t"
         "fragments_file_accession\n"
         "IGVFDS0000AAAA\tnaive T cell\tIGVFSM0000AAAA\t\tIGVFFI0000FNEW\n"
         "IGVFDS0000BBBB\tnaive T cell\tIGVFSM0000BBBB\t\tIGVFFI0000FBBB\n"
+        "IGVFDS0000CCCC\tnaive T cell\tIGVFSM0000CCCC\t\tIGVFFI0000FNEW\n"
     )
     annotations = _write_annotations(
         tmp_path / "annotations.tsv",
         [
             _annotation("naive_T_cell-a", subsample="IGVFSM0000AAAA"),
             _annotation("naive_T_cell-b", subsample="IGVFSM0000BBBB"),
+            _annotation("naive_T_cell-c", subsample="IGVFSM0000CCCC"),
         ],
     )
     return GenUploadConfig(
@@ -364,3 +379,29 @@ def test_derived_from_named_files(
         upload_path=named_file_config.basedir / upload_path,
     )
     assert derived_from == expected
+
+
+@pytest.mark.parametrize(
+    ("pseudobulk_id", "expected"),
+    [
+        ("naive_T_cell-a", ["/analysis-sets/IGVFDS0000AAAA/", "/analysis-sets/IGVFDS0000BBBB/"]),
+        ("naive_T_cell-b", ["/analysis-sets/IGVFDS0000BBBB/"]),
+        # nothing comes from CCCC, so listing it is audited as an unexpected input file set
+        ("naive_T_cell-c", ["/analysis-sets/IGVFDS0000BBBB/"]),
+    ],
+)
+def test_input_file_sets_named_files(
+    named_file_config: GenUploadConfig, pseudobulk_id: str, expected: list[str]
+) -> None:
+    annotations_row = named_file_config.annotations[PseudobulkId(pseudobulk_id)]
+    input_file_sets = sorted(set(named_file_config.get_input_file_sets(annotations_row)))
+    assert input_file_sets == expected
+    # the input file sets are exactly those hosting the files the pseudobulks are derived from (a
+    # row with no matrix, like CCCC, has no RNA pseudobulk)
+    derived_from_file_sets = {
+        # in the object frame a link is the linked record's @id
+        cast(str, named_file_config.lookup_record(portal_id, frame="object")["file_set"])
+        for content_type in (ContentType.FRAGMENTS, ContentType.MATRIX)
+        for portal_id in named_file_config._pseudobulk_input_ids(annotations_row, content_type)
+    }
+    assert input_file_sets == sorted(derived_from_file_sets)

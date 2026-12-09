@@ -587,7 +587,11 @@ class GenUploadConfig:
             )
 
     def get_input_file_sets(self, annotations_row: AnnotationRow) -> Iterator[PortalId]:
-        """Return accession IDs of input file_sets for a given pseudobulk."""
+        """Return Portal IDs of input file_sets for a given pseudobulk.
+
+        With metadata, these are the file sets hosting the files the pseudobulk is derived from:
+        its matrix and fragments files and the annotations file.
+        """
         if self.input_accessions is None:
             for file_set in self.file_sets:
                 yield file_set
@@ -595,27 +599,22 @@ class GenUploadConfig:
                     if input_file_set.get("file_set_type", "") == "intermediate analysis":
                         yield input_file_set["@id"]
         else:
-            for input_accession in self.input_accessions:
+            # The file sets hosting the matrix and fragments files the pseudobulk is derived from.
+            # NOTE: the row's analysis set is not yielded for itself: when its files are named in
+            # the metadata and hosted elsewhere, the pseudobulk uses nothing from it, and the Portal
+            # audits it as an unexpected input file set.
+            for row in self.filled_input_accessions or ():
                 if (
-                    input_accession.cell_name == annotations_row["cell_name"]
-                    and input_accession.subsample == annotations_row["subsample"]
+                    row.cell_name == annotations_row["cell_name"]
+                    and row.subsample == annotations_row["subsample"]
                 ):
-                    yield self.lookup_record(input_accession.analysis_set_accession)["@id"]
-                    # in the object frame a link is the linked record's @id
-                    if input_accession.matrix_file_accession is not None:
-                        yield cast(
-                            PortalId,
-                            self.lookup_record(
-                                input_accession.matrix_file_accession, frame="object"
-                            )["file_set"],
-                        )
-                    if input_accession.fragments_file_accession is not None:
-                        yield cast(
-                            PortalId,
-                            self.lookup_record(
-                                input_accession.fragments_file_accession, frame="object"
-                            )["file_set"],
-                        )
+                    for accession in (row.matrix_file_accession, row.fragments_file_accession):
+                        if accession is not None:
+                            # in the object frame a link is the linked record's @id
+                            yield cast(
+                                PortalId,
+                                self.lookup_record(accession, frame="object")["file_set"],
+                            )
         if self.annotations_file_accession is not None:
             yield cast(
                 PortalId,
