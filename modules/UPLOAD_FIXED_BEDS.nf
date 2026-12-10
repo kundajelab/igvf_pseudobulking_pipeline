@@ -1,10 +1,14 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process UPLOAD_FIXED_BEDS {
     secret 'IGVF_API_KEY'
     secret 'IGVF_SECRET_KEY'
     cpus 2
-    memory '4 GB'
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/IGVF_PORTAL.yaml"
     container "${dotenv('IGVF_PORTAL_IMAGE')}"
     // Keep real uploads on a queue that does not preempt.
@@ -24,6 +28,9 @@ process UPLOAD_FIXED_BEDS {
         path('fixed_beds_summary.tsv'), emit: summary
 
     script:
+    baseMem = 4.GB
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
+    baseTime = 2.h
     tabular_files_json = "tabular_files.json"
     summary_tsv = "fixed_beds_summary.tsv"
     """

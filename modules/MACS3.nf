@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Call peaks on the three pseudoreps of one pseudobulk in a single job, running the three side by
 // side. One job rather than three keeps the many short MACS3 runs from running into the
@@ -13,7 +13,9 @@ process MACS3 {
     container "${dotenv('CALL_PEAKS_IMAGE')}"
     cache 'deep'
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
 
     input:
         tuple val(pseudobulk_id),
@@ -40,6 +42,10 @@ process MACS3 {
             .collect { pseudorep -> 2048 + 6.0 * pseudorep.size() / 2 ** 20 }
             .sum() as long
     )
+    // 99th percentile of realtime in past runs (n=8350): 289 s + 829 s per GB of the three
+    // pseudoreps together
+    pseudorepsSize = [pseudorep_1, pseudorep_2, pseudorep_t].sum { pseudorep -> pseudorep.size() }
+    baseTime = paddedTime(1.s * (300 + 830 * pseudorepsSize / 2 ** 30))
     // MACS3 effective genome size shortcut for each supported species
     genome_size = [human: "hs", mouse: "mm"][species]
     if (genome_size == null) {

@@ -1,11 +1,13 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { metadataLoadMemory ; uncompressedSize } from './file_sizes.nf'
 
 process PSEUDOBULK_RNA {
     cpus 16
     memory { oomMemoryOf(task, baseMem) }
-    time 6.h
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     cache "deep"
@@ -40,9 +42,21 @@ process PSEUDOBULK_RNA {
     // sizes are badly skewed, and one big h5ad next to three small ones needs far less than four
     // big ones. Each worker is a separate process and holds the gene reference and slimmed metadata,
     // measured at ~460 MB.
+    //
+    // Those runs had small metadata files. Each worker loads the metadata itself as it starts, and
+    // one starts for each h5ad at once, so with a large metadata file their loads add up
+    // (see metadataLoadMemory). With a 16.5 million row metadata file, 8 h5ads and 16 cpus, a first
+    // attempt with 44 GB ran out of memory 25 s in, while the workers were starting, and the retry
+    // peaked at 64.7 GB. That was with a metadata loader that took 3x the memory of the current one.
     totalSize = h5ads.collect { h5ad -> h5ad.size() }
         .sort{ s -> -s }.take(Math.min(task.cpus, h5ads.size())).sum()
-    baseMem = 1.MB * ((1024 + 7.5 * totalSize / 2 ** 20 + 512 * task.cpus) as long)
+    baseMem = 1.MB * ((1024 + 7.5 * totalSize / 2 ** 20 + 512 * task.cpus) as long) +
+        metadataLoadMemory(metadata_file) * Math.min(task.cpus, h5ads.size())
+    // 99th percentile of realtime in past runs with 16 cpus (n=62): 23 s + 117 s per GB of totalSize,
+    // plus the workers loading the metadata at the same time (see summarizeQcTime)
+    baseTime = paddedTime(
+        1.s * (25 + 118 * totalSize / 2 ** 30 + 20 * uncompressedSize(metadata_file) / 2 ** 30)
+    )
     """
     export PYTHON_GIL=1
     pseudobulk pseudobulk-rna \

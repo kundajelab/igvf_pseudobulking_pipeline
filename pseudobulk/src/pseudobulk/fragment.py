@@ -54,13 +54,3 @@ class Fragment:
     def shifted(self) -> Fragment:
         """This fragment with both ends moved 4 bp inwards, for the Tn5 insertion offset."""
         return dataclasses.replace(self, start=self.start + 4, end=self.end - 4)
-
-    @property
-    def start_point(self) -> Fragment:
-        """The 1 bp interval at the start of this fragment."""
-        return dataclasses.replace(self, start=self.start, end=self.start + 1)
-
-    @property
-    def end_point(self) -> Fragment:
-        """The 1 bp interval at the end of this fragment."""
-        return dataclasses.replace(self, start=self.end - 1, end=self.end)

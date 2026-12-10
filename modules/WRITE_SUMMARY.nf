@@ -1,8 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process WRITE_SUMMARY {
     cpus 2
-    memory '24 GB'
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/VISUALIZE_QC.yaml"
     container "${dotenv('VISUALIZE_QC_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output",
@@ -20,6 +24,9 @@ process WRITE_SUMMARY {
         path(qc_report)
 
     script:
+    baseMem = 24.GB
+    // longest realtime in past runs (n=122) was 3.7 min
+    baseTime = paddedTime(4.min)
     input_summary_stats = "${metadata_file.getSimpleName()}.summary-stats.tsv"
     qc_report = "${metadata_file.getSimpleName()}.qc.html"
     num_frag = fragment_accession_ids.size()

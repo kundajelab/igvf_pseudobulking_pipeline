@@ -1,10 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process CALL_PEAKS {
     cpus 1
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
 
@@ -53,6 +55,8 @@ process CALL_PEAKS {
         .collect { bedgraph -> bedgraph.size() }
         .sum()
     baseMem = 1.MB * ((2560 + 2.75 * ppoisSize / 2 ** 20) as long)
+    // 99th percentile of realtime in past runs (n=12501): 34 s + 183 s per GB of ppoisSize
+    baseTime = paddedTime(1.s * (40 + 185 * ppoisSize / 2 ** 30))
     // Leave 1 GB for the rest of the pipeline. By default sort sizes its buffer from the node's
     // physical memory, which can exceed the job's limit.
     sort_buffer_size = "${Math.max(256, task.memory.toMega() - 1024)}M"

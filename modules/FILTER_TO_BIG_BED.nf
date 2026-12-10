@@ -1,8 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process FILTER_TO_BIG_BED {
     cpus 2
-    memory { 1.GB + 10.B * bed_files.collect { bed -> bed.size() }.max() }
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "${moduleDir}/../environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
 
@@ -24,6 +28,9 @@ process FILTER_TO_BIG_BED {
             emit: filtered_files
 
     script:
+    baseMem = 1.GB + 10.B * bed_files.collect { bed -> bed.size() }.max()
+    // no traces of past runs to fit; the default walltime of Sherlock's partitions
+    baseTime = 2.h
     output_dir = "output"
     big_beds = bed_accessions.collect { accession -> "${output_dir}/${accession}.bb" }
     fixed_big_bed_jsons = big_bed_jsons.collect { record -> "${output_dir}/${record.name}" }

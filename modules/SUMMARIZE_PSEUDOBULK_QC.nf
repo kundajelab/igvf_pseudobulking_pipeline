@@ -1,5 +1,6 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
+include { metadataLoadMemory ; uncompressedSize } from './file_sizes.nf'
 
 // How much memory an ATAC QC file takes once loaded. A TSS matrix .npz is compressed, and loading it
 // expands it to the total size of the arrays inside, which the zip index records, so it is read
@@ -20,18 +21,60 @@ def loadedQcSize(qc_file) {
     }
 }
 
-// Starting memory for a batch. Fitted to 147 completed tasks and 39 that ran out of memory: peak RSS is
-// 0.10 GB + 0.92 x the largest single analysis set's ATAC QC (its table, plus its TSS matrix as
-// loaded) that a pseudobulk loads (R^2 0.79), since summarize-pseudobulk-qc loads one analysis set
-// at a time and keeps only the pseudobulk's cells. Pseudobulks in a batch run one after another, so
-// the largest one sets the peak. Which analysis sets a pseudobulk loads is not known here, so take
-// the largest of all of them, which every batch stages.
-def summarizeQcMemory(atac_qc_files) {
-    def largest_analysis_set_qc = atac_qc_files
+// Memory that the largest single analysis set's ATAC QC (its table, plus its TSS matrix as loaded)
+// takes. summarize-pseudobulk-qc loads one analysis set at a time and keeps only the pseudobulk's
+// cells. Which analysis sets a pseudobulk loads is not known here, so take the largest of all of
+// them, which every batch stages.
+def largestQcLoad(atac_qc_files) {
+    atac_qc_files
         .groupBy { qc_file -> qc_file.name.replaceAll(/(_tss_matrix\.npz|\.tsv)$/, "") }
         .collect { _analysis_set, qc_files -> qc_files.collect { qc_file -> loadedQcSize(qc_file) }.sum() }
         .max() ?: 0
-    return 1.MB * ((1536 + largest_analysis_set_qc / 2 ** 20) as long)
+}
+
+// The largest total size of one pseudobulk's own QC inputs (its RNA QC, counts, and per-cell FRiP
+// tables) in a batch. These grow with the number of cells in the pseudobulk.
+def largestPseudobulkInputs(manifest, qc_inputs) {
+    def sizes = qc_inputs.collectEntries { qc_file -> [qc_file.name, qc_file.size()] }
+    manifest.collect { row -> row[1..5].sum { file_name -> sizes.get(file_name, 0) } }.max() ?: 0
+}
+
+// Starting memory for a batch. Pseudobulks in a batch run one after another, so the largest one sets
+// the peak, which adds up:
+// - loading the whole metadata file for every pseudobulk (see metadataLoadMemory), which is freed
+//   once subset to the pseudobulk, though not all of it is returned to the OS;
+// - loading the largest single analysis set's ATAC QC (largestQcLoad). Fitted to 147 completed
+//   tasks and 39 that ran out of memory, from runs with small metadata files: peak RSS was 0.10 GB +
+//   0.92 x largestQcLoad (R^2 0.79);
+// - the share of that ATAC QC kept for the pseudobulk, and the pseudobulk's own QC tables, which
+//   both grow with its number of cells, as do the pseudobulk's QC inputs (largestPseudobulkInputs).
+//   In a run where each pseudobulk took every cell of one analysis set, a batch peaked at 16.9 GB,
+//   and an attempt with 14 GB ran out of memory loading the largest analysis set's ATAC QC, after
+//   loading the metadata. Allowing 10x the pseudobulk's QC inputs gives 16.9 GB for that batch.
+//   That peak was with a metadata loader that took 3x the memory of the current one, so this
+//   should leave a margin.
+def summarizeQcMemory(manifest, qc_inputs, atac_qc_files, metadata_file) {
+    return 1.5.GB + metadataLoadMemory(metadata_file) +
+        1.B * ((largestQcLoad(atac_qc_files) + 10 * largestPseudobulkInputs(manifest, qc_inputs)) as long)
+}
+
+// Time for a batch. 99th percentile of realtime in past runs of batches (n=2179): 91 s + 8 s per
+// pseudobulk + 3.9 s per pseudobulk per GB of the largest analysis set's ATAC QC (largestQcLoad).
+// Those runs had small metadata files and pseudobulks. Two terms are added from a run that had
+// neither, a 3.6 GB metadata file and pseudobulks of whole analysis sets: loading the metadata took
+// 36 s per GB uncompressed for every pseudobulk, and the rest of the work 180-245 s per GB of the
+// pseudobulk's own QC inputs. The metadata loader has since become 2.2x as fast (measured on
+// Sherlock), so allow 20 s per GB.
+// On rare occasions jobs can hang due to the workdir not having files updated; a hang costs a retry
+// of the whole batch, with twice the time (see retry.nf).
+def summarizeQcTime(manifest, qc_inputs, atac_qc_files, metadata_file) {
+    def numPseudobulks = manifest.size()
+    def largestQcLoadGb = largestQcLoad(atac_qc_files) / 2 ** 30
+    def metadataGb = uncompressedSize(metadata_file) / 2 ** 30
+    def qcInputsGb = (qc_inputs.sum { qc_file -> qc_file.size() } ?: 0) / 2 ** 30
+    paddedTime(
+        1.s * (95 + numPseudobulks * (8 + 4 * largestQcLoadGb + 20 * metadataGb) + 250 * qcInputsGb)
+    )
 }
 
 // Group a channel of per-pseudobulk tuples of the form
@@ -65,15 +108,18 @@ def batchPseudobulkQcInputs(qc_inputs_ch, batch_size) {
 // character, so "read" would collapse consecutive tabs and shift the later fields.
 process SUMMARIZE_PSEUDOBULK_QC {
     cpus 1
-    // see summarizeQcMemory for the model, and retry.nf for growing it on retry
-    // NOTE: computed in the directive rather than the script block, so that stub runs get it too.
-    memory { oomMemoryOf(task, summarizeQcMemory(atac_qc_files)) }
-    maxRetries { oomMaxRetriesOf(task, summarizeQcMemory(atac_qc_files)) }
-    // Each pseudobulk should take around one minute. On rare occasions jobs can hang due to the workdir
-    // not having files updated, and since there are many of these jobs they are more likely to be
-    // affected; a hang now costs a retry of the whole batch. Time cap scales with attempt so a
-    // genuinely slow task gets room on retry.
-    time { (10.min + 2.min * manifest.size()) * task.attempt }
+    // see summarizeQcMemory and summarizeQcTime for the models, and retry.nf for growing them on retry
+    // NOTE: computed in the directives rather than the script block, so that stub runs get them too.
+    memory { oomMemoryOf(task, summarizeQcMemory(manifest, qc_inputs, atac_qc_files, metadata_file)) }
+    time { retryTimeOf(task, summarizeQcTime(manifest, qc_inputs, atac_qc_files, metadata_file)) }
+    errorStrategy {
+        retryErrorStrategy(
+            task,
+            summarizeQcMemory(manifest, qc_inputs, atac_qc_files, metadata_file),
+            summarizeQcTime(manifest, qc_inputs, atac_qc_files, metadata_file)
+        )
+    }
+    maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks",

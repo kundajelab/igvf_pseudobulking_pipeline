@@ -1,4 +1,8 @@
+import dataclasses
 import gzip
+import random
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Thread
 from typing import NamedTuple
@@ -8,7 +12,10 @@ import pandas as pd
 import pytest
 import scipy.sparse
 
-from pseudobulk.tools.split_fragments import split_fragments
+from pseudobulk.fragment import Fragment
+from pseudobulk.tools import split_fragments as split_fragments_module
+from pseudobulk.tools.split_fragments import PseudobulkFiles, split_fragments
+from pseudobulk.types import PseudobulkName
 
 _ACCESSION = "ACC1"
 _TSS_HALF_WINDOW = 2000
@@ -296,3 +303,102 @@ def test_split_fragments_fails_when_every_worker_fails(tmp_path: Path) -> None:
     assert not thread.is_alive(), "split_fragments hung after its worker threads failed"
     assert len(exceptions) == 1
     assert isinstance(exceptions[0], ValueError)
+
+
+def _shuffled_fragments(num_fragments: int) -> list[Fragment]:
+    """Fragments as split-fragments holds them, in no particular order, with some duplicates.
+
+    The contigs and barcodes sort differently by name than by number ("chr10" < "chr2"), and the
+    positions span the full range of a 32 bit position.
+    """
+    rng = np.random.default_rng(seed=1)
+    contigs = ["chr1", "chr2", "chr10", "chrX"]
+    barcodes = ["bc2", "bc10", "bc1", "AAAC-1", "TTTG-1"]
+    lines: list[str] = []
+    for _ in range(num_fragments):
+        start = int(rng.choice([0, 10, int(rng.integers(0, 2**31 - 1_000))]))
+        end = start + int(rng.integers(9, 600))
+        lines.append(
+            f"{rng.choice(contigs)}\t{start}\t{end}\t{rng.choice(barcodes)}\t{rng.integers(1, 5)}"
+        )
+    lines += lines[: num_fragments // 10]  # identical fragments, whose order must stay stable
+    rng.shuffle(lines)
+    return [Fragment.from_line(line) for line in lines]
+
+
+def test_sort_fragments_matches_tuple_sort() -> None:
+    """The packed int key must put fragments in the same order as the tuple key it replaced."""
+    fragments = _shuffled_fragments(5_000)
+    expected = sorted(
+        fragments, key=lambda frag: (frag.contig, frag.start, frag.end, frag.barcode_sample)
+    )
+    contigs = {fragment.contig for fragment in fragments}
+    contig_ranks = {contig: rank for rank, contig in enumerate(sorted(contigs))}
+
+    split_fragments_module._sort_fragments(fragments, contig_ranks)
+
+    # compare the objects themselves, so that the order of identical fragments is checked too
+    assert [id(fragment) for fragment in fragments] == [id(fragment) for fragment in expected]
+
+
+def _reference_write_fragment(pseudobulk_files: PseudobulkFiles, fragment: Fragment) -> None:
+    """PseudobulkFiles.write_fragment, which write_fragments replaced.
+
+    It is copied verbatim, except that the Fragment.start_point and Fragment.end_point properties it
+    used are written out here.
+    """
+    shifted = fragment.shifted
+    start_point = dataclasses.replace(shifted, start=shifted.start, end=shifted.start + 1)
+    end_point = dataclasses.replace(shifted, start=shifted.end - 1, end=shifted.end)
+    pseudobulk_files.pseudorep_t_out.write(f"{start_point}")
+    pseudobulk_files.pseudorep_t_out.write(f"{end_point}")
+    if random.random() < 0.5:
+        pseudobulk_files.pseudorep1_out.write(f"{start_point}")
+        pseudobulk_files.pseudorep1_out.write(f"{end_point}")
+    else:
+        pseudobulk_files.pseudorep2_out.write(f"{start_point}")
+        pseudobulk_files.pseudorep2_out.write(f"{end_point}")
+    pseudobulk_files.fragments_out.write(f"{fragment}")
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, None])
+def test_write_fragments_matches_write_fragment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk_size: int | None
+) -> None:
+    """write_fragments must write exactly what write_fragment did, and make the same random draws.
+
+    Small chunk sizes check that chunks are written in order, and that one not filled is too.
+    """
+    if chunk_size is not None:
+        monkeypatch.setattr(split_fragments_module, "_WRITE_CHUNK_SIZE", chunk_size)
+    fragments = _shuffled_fragments(1_000)
+
+    def write(output_dir: Path, write_all: Callable[[PseudobulkFiles], None]) -> float:
+        random.seed(42)
+        with ExitStack() as exit_stack:
+            write_all(
+                PseudobulkFiles.new(
+                    pseudobulk=PseudobulkName("pb"),
+                    exit_stack=exit_stack,
+                    output_dir=output_dir,
+                    analysis_set_accession=_ACCESSION,
+                )
+            )
+        return random.random()  # the next draw, which depends on how many were made
+
+    def write_each(pseudobulk_files: PseudobulkFiles) -> None:
+        for fragment in fragments:
+            _reference_write_fragment(pseudobulk_files, fragment)
+
+    expected_next_draw = write(tmp_path / "expected", write_each)
+    next_draw = write(tmp_path / "actual", lambda files: files.write_fragments(fragments))
+
+    expected_files = sorted((tmp_path / "expected").rglob("*.tsv"))
+    actual_files = sorted((tmp_path / "actual").rglob("*.tsv"))
+    assert [path.relative_to(tmp_path / "expected") for path in expected_files] == [
+        path.relative_to(tmp_path / "actual") for path in actual_files
+    ]
+    assert len(actual_files) == 4
+    for expected_file, actual_file in zip(expected_files, actual_files, strict=True):
+        assert actual_file.read_bytes() == expected_file.read_bytes(), f"{actual_file.name} differs"
+    assert next_draw == expected_next_draw

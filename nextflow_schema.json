@@ -116,12 +116,17 @@
     "oom_max_retries": {
       "type": "number",
       "default": 2,
-      "description": "Max number of retries due to out-of-memory errors."
+      "description": "Max number of retries due to out-of-memory errors, each with twice the memory."
     },
     "preemptible_max_retries": {
       "type": "number",
       "default": 5,
-      "description": "Max number of retries due to cluster preemption."
+      "description": "Max number of retries with the same resources, after cluster preemption (owners queue only) or a job that vanished without an exit status."
+    },
+    "time_max_retries": {
+      "type": "number",
+      "default": 2,
+      "description": "Max number of retries due to running out of time, each with twice the time."
     },
     "trace_timestamp": {
       "type": "string",

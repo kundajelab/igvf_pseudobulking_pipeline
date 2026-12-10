@@ -1,8 +1,12 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 process COLLECT_PSEUDOBULK_QC {
     cpus 2
-    memory '8 GB'
+    memory { oomMemoryOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/",
@@ -15,6 +19,9 @@ process COLLECT_PSEUDOBULK_QC {
         path(pseudobulk_qc), emit: pseudobulk_qc_out
 
     script:
+    baseMem = 8.GB
+    // longest realtime in past runs (n=125) was 6 s
+    baseTime = paddedTime(1.min)
     pseudobulk_qc = "pseudobulk_qc.tsv.gz"
     """
     find -L qc_summaries -type f -name "*.tsv" \

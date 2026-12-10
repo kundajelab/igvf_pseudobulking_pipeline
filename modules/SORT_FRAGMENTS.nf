@@ -1,5 +1,5 @@
 include { dotenv } from 'plugin/nf-dotenv'
-include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
+include { oomMemoryOf ; paddedTime ; retryTimeOf ; retryErrorStrategy ; retryMaxRetries } from './retry.nf'
 
 // Sort all four fragment sets of one pseudobulk in a single job: the separated fragments that are
 // published, and the three pseudoreps that peaks are called on. Each set gathers that pseudobulk's
@@ -8,7 +8,9 @@ include { oomMemoryOf ; oomMaxRetriesOf } from './retry.nf'
 process SORT_FRAGMENTS {
     cpus 2
     memory { oomMemoryOf(task, baseMem) }
-    maxRetries { oomMaxRetriesOf(task, baseMem) }
+    time { retryTimeOf(task, baseTime) }
+    errorStrategy { retryErrorStrategy(task, baseMem, baseTime) }
+    maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
     publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
@@ -56,6 +58,8 @@ process SORT_FRAGMENTS {
         .collect { tsvs -> tsvs.collect { tsv -> tsv.size() }.sum() }
         .max()
     baseMem = 1.GB + 1.MB * ((3.5 * inputSize / 2 ** 20) as long)
+    // 99th percentile of realtime in past runs (n=11068): 4 s + 260 s per GB of inputSize
+    baseTime = paddedTime(1.s * (10 + 260 * inputSize / 2 ** 30))
     // Leave 1 GB for awk, cut, bgzip and the shell. By default sort sizes its buffer from the node's
     // physical memory, which can exceed the job's limit.
     sort_buffer_size = "${Math.max(256, task.memory.toMega() - 1024)}M"

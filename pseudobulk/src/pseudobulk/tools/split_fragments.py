@@ -6,7 +6,7 @@ import logging
 import random
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from io import BufferedReader
 from pathlib import Path
@@ -17,6 +17,7 @@ from threading import (
 )
 from typing import (
     BinaryIO,
+    Final,
     TextIO,
     cast,
 )
@@ -37,6 +38,14 @@ from pseudobulk.types import (
     PseudobulkName,
 )
 from pseudobulk.utils import create_and_write
+
+_WRITE_CHUNK_SIZE: Final[int] = 100_000
+"""Number of fragments that PseudobulkFiles.write_fragments formats before writing them out."""
+
+
+def _fragment_line(fragment: Fragment, start: int, end: int) -> str:
+    """A line of a fragments file for fragment, with its start and end replaced."""
+    return f"{fragment.contig}\t{start}\t{end}\t{fragment.barcode_sample}\t{fragment.num_reads}\n"
 
 
 @dataclasses.dataclass
@@ -103,23 +112,39 @@ class PseudobulkFiles:
             ),
         )
 
-    def write_fragment(self, fragment: Fragment) -> None:
-        """Write a fragment, and its insertion sites to pseudorep T and one of pseudoreps 1 and 2.
+    def write_fragments(self, fragments: Sequence[Fragment]) -> None:
+        """Write fragments, and their insertion sites to pseudorep T and one of pseudoreps 1 and 2.
 
-        Which of pseudoreps 1 and 2 is chosen at random.
+        Which of pseudoreps 1 and 2 each fragment's insertion sites go to is chosen at random, with
+        one draw per fragment, in order.
+
+        NOTE: this is most of the time split-fragments spends after QC. Formatting the lines
+        straight from each fragment's fields, and writing a chunk of lines at a time, is ~5x faster
+        than building Fragment copies for the insertion sites and writing each line on its own.
         """
-        shifted = fragment.shifted
-        start_point = shifted.start_point
-        end_point = shifted.end_point
-        self.pseudorep_t_out.write(f"{start_point}")
-        self.pseudorep_t_out.write(f"{end_point}")
-        if random.random() < 0.5:
-            self.pseudorep1_out.write(f"{start_point}")
-            self.pseudorep1_out.write(f"{end_point}")
-        else:
-            self.pseudorep2_out.write(f"{start_point}")
-            self.pseudorep2_out.write(f"{end_point}")
-        self.fragments_out.write(f"{fragment}")
+        for chunk in itertools.batched(fragments, _WRITE_CHUNK_SIZE, strict=False):
+            fragment_lines: list[str] = []
+            pseudorep_t_lines: list[str] = []
+            pseudorep1_lines: list[str] = []
+            pseudorep2_lines: list[str] = []
+            for fragment in chunk:
+                start = int(fragment.start)
+                end = int(fragment.end)
+                fragment_lines.append(_fragment_line(fragment, start, end))
+                # Tn5 inserts 4 bp inside each end of the fragment (see Fragment.shifted). Each
+                # insertion site is written as a 1 bp interval.
+                start_insertion = _fragment_line(fragment, start + 4, start + 5)
+                end_insertion = _fragment_line(fragment, end - 5, end - 4)
+                insertion_lines = start_insertion + end_insertion
+                pseudorep_t_lines.append(insertion_lines)
+                if random.random() < 0.5:
+                    pseudorep1_lines.append(insertion_lines)
+                else:
+                    pseudorep2_lines.append(insertion_lines)
+            self.fragments_out.write("".join(fragment_lines))
+            self.pseudorep_t_out.write("".join(pseudorep_t_lines))
+            self.pseudorep1_out.write("".join(pseudorep1_lines))
+            self.pseudorep2_out.write("".join(pseudorep2_lines))
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
@@ -434,6 +459,33 @@ def _write_qc(
     )
 
 
+def _sort_fragments(fragments: list[Fragment], contig_ranks: Mapping[Contig, int]) -> None:
+    """Sort fragments in place by contig, start, end and barcode.
+
+    Args:
+        fragments: Fragments to sort. Their positions must be non-negative, as in any BED file.
+        contig_ranks: The position of each contig of fragments when contigs are sorted by name.
+
+    NOTE: the key is one int per fragment, packing the contig's rank, the start, the end, and the
+    barcode's rank into 32 bits each. The ranks keep the order of the names, so the fragments end
+    up in the same order as sorting by the tuple (contig, start, end, barcode_sample). Comparing
+    ints rather than tuples of str and numpy scalars is 1.25x to 1.75x faster (measured on macOS
+    and on Sherlock), and the keys take ~79 rather than ~104 bytes per fragment while sorting.
+    """
+    barcode_ranks = {
+        barcode: rank
+        for rank, barcode in enumerate(sorted({fragment.barcode_sample for fragment in fragments}))
+    }
+    fragments.sort(
+        key=lambda fragment: (
+            (contig_ranks[fragment.contig] << 96)
+            | (int(fragment.start) << 64)
+            | (int(fragment.end) << 32)
+            | barcode_ranks[fragment.barcode_sample]
+        )
+    )
+
+
 def split_fragments(
     *,
     fragments_file: Path,
@@ -519,6 +571,10 @@ def split_fragments(
     # NOTE: the worker threads collect fragments, and create BarcodeQcs, in whatever order they
     # happen to process them. Sort the pseudobulks and their fragments so that the random draws
     # splitting them into pseudoreps are made in the same order on every run.
+    contig_ranks = {contig: rank for rank, contig in enumerate(sorted(allowed_chrs))}
+    sort_secs = 0.0
+    write_secs = 0.0
+    num_written_fragments = 0
     for pseudobulk in sorted(pseudobulk_barcode_qcs):
         fragments: list[Fragment] = []
         for barcode_qc in pseudobulk_barcode_qcs.pop(pseudobulk):
@@ -528,8 +584,9 @@ def split_fragments(
                     barcode_qc.annotated = True
                     fragments.append(fragment)
             barcode_qc.fragments = []
-        fragments.sort(key=lambda frag: (frag.contig, frag.start, frag.end, frag.barcode_sample))
-
+        sort_start = time.perf_counter()
+        _sort_fragments(fragments, contig_ranks)
+        write_start = time.perf_counter()
         with ExitStack() as exit_stack:
             pseudobulk_out = PseudobulkFiles.new(
                 pseudobulk=pseudobulk,
@@ -537,11 +594,17 @@ def split_fragments(
                 output_dir=output_dir,
                 analysis_set_accession=analysis_set_accession,
             )
-            for fragment in fragments:
-                pseudobulk_out.write_fragment(fragment)
+            pseudobulk_out.write_fragments(fragments)
+        sort_secs += write_start - sort_start
+        write_secs += time.perf_counter() - write_start
+        num_written_fragments += len(fragments)
         del fragments
 
-    logger.info(f"Wrote {num_pseudobulk_barcodes} pseudobulk barcodes.")
+    logger.info(
+        f"Wrote {num_pseudobulk_barcodes} pseudobulk barcodes, with {num_written_fragments}"
+        f" fragments. Spent {utils.elapsed_time(sort_secs)} sorting fragments, and"
+        f" {utils.elapsed_time(write_secs)} writing them."
+    )
 
     _write_qc(
         analysis_set_accession=analysis_set_accession,
