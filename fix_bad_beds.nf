@@ -19,9 +19,14 @@ workflow {
         .map { bed -> "${bed.simpleName};${bed.simpleName}" }
         .toSortedList()
         .flatten()
+    // NOTE: DOWNLOAD_ACCESSION_FILES takes each accession with the content type its file must have,
+    // and every file named here must be found
     DOWNLOAD_BEDS(
-        bed_accessions_ch.buffer(size: params.download_batch_size, remainder: true),
-        params.igvf_mode
+        bed_accessions_ch
+            .map { accession -> [accession, "PEAKS"] }
+            .buffer(size: params.download_batch_size, remainder: true),
+        params.igvf_mode,
+        true
     )
 
     // Download all the FASTAs that are needed
@@ -35,9 +40,10 @@ workflow {
         .flatten()
     DOWNLOAD_FASTAS(
         ref_accessions_ch
-            .map { ref_a -> "${ref_a};${ref_a}" }
+            .map { ref_a -> ["${ref_a};${ref_a}", "GENOME_REFERENCE"] }
             .buffer(size: 16, remainder: true),
-        params.igvf_mode
+        params.igvf_mode,
+        true
     )
     // Get the chr_sizes TSV for each reference, this is what the fixing Process needs.
     GET_CHR_SIZES(DOWNLOAD_FASTAS.out.fasta_files.flatten())

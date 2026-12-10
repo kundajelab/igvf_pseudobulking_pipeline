@@ -8,10 +8,10 @@ from collections.abc import (
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, cast, overload
 
 from igvf_portal import VERSION, utils
-from igvf_portal.connection import PConnection
+from igvf_portal.connection import PConnection, local_accession
 from igvf_portal.enums import (
     AnalysisStep,
     ContentType,
@@ -48,9 +48,9 @@ class GenUploadConfig:
     metadata_path: Path | None = None
     annotations_path: Path | None = None
     logger: ParallelLogger
-    _content_accessions: dict[tuple[AccessionId | PortalId, ContentType], set[AccessionId]] = (
-        dataclasses.field(default_factory=dict)
-    )
+    _content_accessions: dict[
+        tuple[AccessionId | PortalId, ContentType, bool], set[AccessionId]
+    ] = dataclasses.field(default_factory=dict)
     step_1_aliases: defaultdict[Alias, list[Alias]] = dataclasses.field(
         default_factory=lambda: defaultdict(list)
     )
@@ -94,18 +94,80 @@ class GenUploadConfig:
             f"'igvf_pseudobulking_pipeline-v{VERSION}'"
         )
 
+    @overload
+    def _ensure_accession(self, obj_id: None) -> None: ...
+
+    @overload
+    def _ensure_accession(self, obj_id: AccessionId | PortalId | Alias) -> AccessionId: ...
+
+    def _ensure_accession(
+        self, obj_id: AccessionId | PortalId | Alias | None
+    ) -> AccessionId | None:
+        """Ensure that an object ID is an AccessionId (or None)."""
+        return (
+            None
+            if obj_id is None
+            else local_accession(obj_id)
+            or self.connection.lookup_record(obj_id, frame="object")["accession"]
+        )
+
+    def _ensure_accession_ids(
+        self, annotation_accessions: AnnotationAccessions
+    ) -> AnnotationAccessions:
+        """Ensure that all the IDs in AnnotationAccessions are AccessionIds."""
+        return AnnotationAccessions(
+            analysis_set_accession=self._ensure_accession(
+                annotation_accessions.analysis_set_accession
+            ),
+            cell_name=annotation_accessions.cell_name,
+            subsample=annotation_accessions.subsample,
+            matrix_file_accession=self._ensure_accession(
+                annotation_accessions.matrix_file_accession
+            ),
+            fragments_file_accession=self._ensure_accession(
+                annotation_accessions.fragments_file_accession
+            ),
+        )
+
     @cached_property
     def input_accessions(self) -> frozenset[AnnotationAccessions] | None:
         """Get AnnotationAccessions objects from input metadata TSV."""
         if self.metadata_path is None:
             return None
-
         return frozenset(
-            AnnotationAccessions.from_csv_row(row)
+            self._ensure_accession_ids(AnnotationAccessions.from_csv_row(row))
             for row in utils.iter_csv_rows(
                 csv_path=self.metadata_path,
                 required_columns=("analysis_set_accession",),
             )
+        )
+
+    @cached_property
+    def filled_input_accessions(self) -> frozenset[AnnotationAccessions] | None:
+        """Get input_accessions, then fill out matrix and fragment accessions if they are None."""
+        if self.input_accessions is None:
+            return None
+
+        def _fill(_ia: AnnotationAccessions, _c: ContentType) -> AccessionId | None:
+            _id = self._get_content_type_accession(_ia, _c, check_input_for=False)
+            if len(_id) == 0:
+                return None
+            elif len(_id) == 1:
+                return next(iter(_id))
+            else:
+                raise ValueError(
+                    f"Got multiple files of type {_c} for analysis set {_ia.analysis_set_accession}"
+                )
+
+        return frozenset(
+            AnnotationAccessions(
+                analysis_set_accession=ia.analysis_set_accession,
+                cell_name=ia.cell_name,
+                subsample=ia.subsample,
+                matrix_file_accession=_fill(ia, ContentType.MATRIX),
+                fragments_file_accession=_fill(ia, ContentType.FRAGMENTS),
+            )
+            for ia in self.input_accessions
         )
 
     @cached_property
@@ -146,12 +208,13 @@ class GenUploadConfig:
         self,
         analysis_set_accession: AccessionId | PortalId,
         content_type: ContentType,
+        check_input_for: bool = True,
     ) -> set[AccessionId]:
         """Query portal for all input files to specified analysis set of specified ContentType.
 
-        If there are no such files, check intermediate analysis sets.
+        If there are no such files and check_input_for is True, check intermediate analysis sets.
         """
-        key = (analysis_set_accession, content_type)
+        key = (analysis_set_accession, content_type, check_input_for)
         if key in self._content_accessions:
             return self._content_accessions[key]
         file_accessions = {
@@ -159,7 +222,7 @@ class GenUploadConfig:
             for input_file in self.lookup_record(analysis_set_accession)["files"]
             if content_type.is_wanted(input_file)
         }
-        if len(file_accessions) == 0:
+        if check_input_for and len(file_accessions) == 0:
             # didn't find any references for this analysis set, find references for analysis sets
             # listed in "input_for"
             input_for = self.lookup_record(analysis_set_accession).get("input_for", None)
@@ -181,7 +244,10 @@ class GenUploadConfig:
         return file_accessions
 
     def _get_content_type_accession(
-        self, input_accession: AnnotationAccessions, content_type: ContentType
+        self,
+        input_accession: AnnotationAccessions,
+        content_type: ContentType,
+        check_input_for: bool = True,
     ) -> set[AccessionId]:
         """For a given AnnotationAccessions, get the input files of the requested ContentType."""
         match content_type:
@@ -196,6 +262,7 @@ class GenUploadConfig:
             return self._lookup_content_accessions(
                 input_accession.analysis_set_accession,
                 content_type=content_type,
+                check_input_for=check_input_for,
             )
         else:
             return {accession_id}
@@ -235,10 +302,13 @@ class GenUploadConfig:
 
     def _lookup_aligned_refs(self, accession: AccessionId) -> list[PortalId]:
         """Get reference files for an aligned file (e.g. matrix or fragments file) accession ID."""
-        return [
-            rec if isinstance(rec, str) else rec["@id"]
-            for rec in self.lookup_record(accession, frame="object")["reference_files"]
-        ]
+        try:
+            return [
+                rec if isinstance(rec, str) else rec["@id"]
+                for rec in self.lookup_record(accession, frame="object")["reference_files"]
+            ]
+        except KeyError as key_error:
+            raise ValueError(f"{accession} has no 'reference_files'") from key_error
 
     @cached_property
     def reference_ids(self) -> set[PortalId]:
@@ -354,6 +424,41 @@ class GenUploadConfig:
         """Get mapping from input file_set ID to set of input matrix IDs."""
         return self._collect_portal_ids_by_file_set(self.input_matrices_portal_ids)
 
+    def _pseudobulk_input_ids(
+        self, annotations_row: AnnotationRow, content_type: ContentType
+    ) -> set[PortalId]:
+        """Get the Portal IDs of the matrix or fragments files a pseudobulk was made from.
+
+        With metadata, these are the files of the metadata rows for the pseudobulk's cell_name and
+        subsample. Without it, they are the pipeline's input files hosted in the pseudobulk's input
+        file sets.
+        NOTE: with metadata, the input file sets must not be used: a file named in the metadata may
+        be hosted in a file set that also hosts another row's files, which would then be included.
+        """
+        if self.filled_input_accessions is None:
+            file_set_portal_ids = (
+                self.file_set_fragments_portal_ids
+                if content_type == ContentType.FRAGMENTS
+                else self.file_set_matrices_portal_ids
+            )
+            return {
+                portal_id
+                for file_set in self.get_input_file_sets(annotations_row)
+                for portal_id in file_set_portal_ids.get(file_set, [])
+            }
+        return {
+            self.lookup_record(accession, frame="object")["@id"]
+            for row in self.filled_input_accessions
+            if row.cell_name == annotations_row["cell_name"]
+            and row.subsample == annotations_row["subsample"]
+            for accession in (
+                row.fragments_file_accession
+                if content_type == ContentType.FRAGMENTS
+                else row.matrix_file_accession,
+            )
+            if accession is not None
+        }
+
     def derived_from(
         self,
         analysis_step: AnalysisStep,
@@ -379,19 +484,11 @@ class GenUploadConfig:
         match analysis_step, output_category:
             case AnalysisStep.PSEUDOBULK_ATAC_SEQ, OutputCategory.PSEUDOBULK:
                 annotations_row = self.get_annotations_row(pseudobulk_path=upload_path)
-                input_ids = {
-                    portal_id
-                    for file_set in self.get_input_file_sets(annotations_row)
-                    for portal_id in self.file_set_fragments_portal_ids.get(file_set, [])
-                }
+                input_ids = self._pseudobulk_input_ids(annotations_row, ContentType.FRAGMENTS)
                 derived_from_ids = sorted(input_ids | annotations_id_list)
             case AnalysisStep.PSEUDOBULK_RNA_SEQ, OutputCategory.PSEUDOBULK:
                 annotations_row = self.get_annotations_row(pseudobulk_path=upload_path)
-                input_ids = {
-                    portal_id
-                    for file_set in self.get_input_file_sets(annotations_row)
-                    for portal_id in self.file_set_matrices_portal_ids.get(file_set, [])
-                }
+                input_ids = self._pseudobulk_input_ids(annotations_row, ContentType.MATRIX)
                 derived_from_ids = sorted(input_ids | annotations_id_list)
             case AnalysisStep.PEAK_CALLING, OutputCategory.PSEUDOBULK:
                 # peak calling depends on all the ATAC_SEQ pseudobulks in the same pseudobulk file
@@ -415,21 +512,44 @@ class GenUploadConfig:
                 # this is an accession QC file,  only take the derived_from_ids that are in the
                 # input accession
                 analysis_set_accession = AccessionId(upload_path.name.split("_", 1)[0])
-                analysis_set_id = self.lookup_record(analysis_set_accession, frame="object")["@id"]
-                derived_from_ids = sorted(
-                    {
+                annotation_accessions = (
+                    None
+                    if self.filled_input_accessions is None
+                    else next(
+                        (
+                            row
+                            for row in self.filled_input_accessions
+                            if row.analysis_set_accession == analysis_set_accession
+                        ),
+                        None,
+                    )
+                )
+                if annotation_accessions is None:
+                    analysis_set_id = self.lookup_record(analysis_set_accession, frame="object")[
+                        "@id"
+                    ]
+                    aligned_ids = {
                         input_id
                         for input_ids in (
-                            self.input_fragments_portal_ids,
                             self.input_matrices_portal_ids,
-                            annotations_id_list,
+                            self.input_fragments_portal_ids,
                         )
                         if input_ids is not None
                         for input_id in input_ids
                         if self.lookup_record(input_id, frame="object")["file_set"]
                         == analysis_set_id
                     }
-                )
+                else:
+                    aligned_ids = {
+                        self.lookup_record(_id, frame="object")["@id"]
+                        for _id in (
+                            annotation_accessions.matrix_file_accession,
+                            annotation_accessions.fragments_file_accession,
+                        )
+                        if _id is not None
+                    }
+                derived_from_ids = sorted(aligned_ids | annotations_id_list)
+
             case AnalysisStep.QC, OutputCategory.PRINCIPAL:
                 derived_from_ids = sorted(
                     {
@@ -449,7 +569,10 @@ class GenUploadConfig:
                     f"{output_category}."
                 )
         if derived_from_ids is None or len(derived_from_ids) == 0:
-            raise ValueError(f"Unable to find derived_from for analysis_step {analysis_step}")
+            raise ValueError(
+                f"Unable to find derived_from for {upload_path} in {analysis_step} from file set "
+                f"{file_set_alias}"
+            )
         return derived_from_ids
 
     @cached_property
@@ -464,7 +587,11 @@ class GenUploadConfig:
             )
 
     def get_input_file_sets(self, annotations_row: AnnotationRow) -> Iterator[PortalId]:
-        """Return accession IDs of input file_sets for a given pseudobulk."""
+        """Return Portal IDs of input file_sets for a given pseudobulk.
+
+        With metadata, these are the file sets hosting the files the pseudobulk is derived from:
+        its matrix and fragments files and the annotations file.
+        """
         if self.input_accessions is None:
             for file_set in self.file_sets:
                 yield file_set
@@ -472,27 +599,22 @@ class GenUploadConfig:
                     if input_file_set.get("file_set_type", "") == "intermediate analysis":
                         yield input_file_set["@id"]
         else:
-            for input_accession in self.input_accessions:
+            # The file sets hosting the matrix and fragments files the pseudobulk is derived from.
+            # NOTE: the row's analysis set is not yielded for itself: when its files are named in
+            # the metadata and hosted elsewhere, the pseudobulk uses nothing from it, and the Portal
+            # audits it as an unexpected input file set.
+            for row in self.filled_input_accessions or ():
                 if (
-                    input_accession.cell_name == annotations_row["cell_name"]
-                    and input_accession.subsample == annotations_row["subsample"]
+                    row.cell_name == annotations_row["cell_name"]
+                    and row.subsample == annotations_row["subsample"]
                 ):
-                    yield self.lookup_record(input_accession.analysis_set_accession)["@id"]
-                    # in the object frame a link is the linked record's @id
-                    if input_accession.matrix_file_accession is not None:
-                        yield cast(
-                            PortalId,
-                            self.lookup_record(
-                                input_accession.matrix_file_accession, frame="object"
-                            )["file_set"],
-                        )
-                    if input_accession.fragments_file_accession is not None:
-                        yield cast(
-                            PortalId,
-                            self.lookup_record(
-                                input_accession.fragments_file_accession, frame="object"
-                            )["file_set"],
-                        )
+                    for accession in (row.matrix_file_accession, row.fragments_file_accession):
+                        if accession is not None:
+                            # in the object frame a link is the linked record's @id
+                            yield cast(
+                                PortalId,
+                                self.lookup_record(accession, frame="object")["file_set"],
+                            )
         if self.annotations_file_accession is not None:
             yield cast(
                 PortalId,
