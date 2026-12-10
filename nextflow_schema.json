@@ -76,6 +76,11 @@
       "enum": ["copy", "link", "move", "symlink", "copyNoFollow", "rellink"],
       "description": "Mode for publishing output files. See nextflow documentation for publishDir for more details."
     },
+    "publish_root": {
+      "type": "string",
+      "format": "directory-path",
+      "description": "Folder to publish outputs and trace files to, in a subfolder per principal analysis. Defaults to workspace. The work dir, downloads and nextflow's own files stay in workspace."
+    },
     "split_fragments_cpus": {
       "type": "integer",
       "default": 6,

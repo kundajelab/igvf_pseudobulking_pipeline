@@ -13,11 +13,11 @@ process SORT_FRAGMENTS {
     maxRetries { retryMaxRetries() }
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${sorted_fragments_tsv}",
         saveAs: { _file_name -> "fragments.tsv.gz" },
         mode: params.publish_mode
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${sorted_fragments_bigbed}",
         saveAs: { _file_name -> "fragments.bb" },
         mode: params.publish_mode

@@ -10,19 +10,19 @@ process CALL_PEAKS {
     conda "environments/CALL_PEAKS.yaml"
     container "${dotenv('CALL_PEAKS_IMAGE')}"
     // Publish under the names IGVF_UPLOAD gives these files (see submitted_file_name in upload_tsvs)
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${raw_insertions_bigwig}",
         saveAs: { _file_name -> "raw_insertions.bw" },
         mode: params.publish_mode
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${filtered_overlap_calls}",
         saveAs: { _file_name -> "peaks.narrowPeak.gz" },
         mode: params.publish_mode
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${filtered_overlap_bigbed}",
         saveAs: { _file_name -> "peaks.narrowPeak.bb" },
         mode: params.publish_mode
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks/${pseudobulk_id}",
         pattern: "${pvalue_bigwig}",
         saveAs: { _file_name -> "peaks_minuslog10pval.bw" },
         mode: params.publish_mode

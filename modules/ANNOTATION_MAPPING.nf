@@ -12,7 +12,7 @@ process ANNOTATION_MAPPING {
     maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output",
         pattern: "${annotation_mapping}",
         mode: params.publish_mode
 

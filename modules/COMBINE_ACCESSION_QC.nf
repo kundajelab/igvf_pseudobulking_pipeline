@@ -20,7 +20,7 @@ process COMBINE_ACCESSION_QC {
     maxRetries { retryMaxRetries() }
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/analysis_accession_qc_reports",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/analysis_accession_qc_reports",
         pattern: "*_per_cell_qc.tsv.gz",
         mode: params.publish_mode
 

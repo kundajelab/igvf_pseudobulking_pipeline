@@ -11,7 +11,7 @@ process PSEUDOBULK_RNA {
     conda "environments/PSEUDOBULK.yaml"
     container "${dotenv('PSEUDOBULK_IMAGE')}"
     cache "deep"
-    publishDir "${params.workspace}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks",
+    publishDir "${params.publish_root}/${params.principal_analysis.replace(",", "-")}/output/pseudobulks",
         pattern: "pseudobulks/*",
         saveAs: { file_name ->
             def pseudobulk_id = file_name.tokenize("/")[-1].tokenize(".")[0]

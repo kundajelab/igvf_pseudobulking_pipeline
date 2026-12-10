@@ -104,18 +104,23 @@ analysis_accession="$(basename "$run_folder")"
 
 # find the working folder for the IGVF_UPLOAD process
 pushd "$run_folder" &> /dev/null
-# NOTE: output/upload.sh is published as a symlink into the IGVF_UPLOAD work dir. If it is missing,
-# or is a regular file because remove-intermediates.sh replaced the symlinks, readlink -f still
-# succeeds and would point at the output folder, which lacks the staged inputs.
-if [[ ! -L output/upload.sh ]]; then
-    1>&2 echo "'$run_folder/output/upload.sh' is not a symlink into the IGVF_UPLOAD work dir."
+# NOTE: igvf_upload/upload.sh is published as a symlink into the IGVF_UPLOAD work dir. Runs from
+# before outputs could be published outside the workspace have it as output/upload.sh instead. If it
+# is missing, or is a regular file because remove-intermediates.sh replaced the symlinks, readlink -f
+# still succeeds and would point at the output folder, which lacks the staged inputs.
+upload_link=igvf_upload/upload.sh
+if [[ ! -e "$upload_link" && ! -L "$upload_link" ]]; then
+    upload_link=output/upload.sh
+fi
+if [[ ! -L "$upload_link" ]]; then
+    1>&2 echo "'$run_folder/$upload_link' is not a symlink into the IGVF_UPLOAD work dir."
     exit 1
 fi
 # NOTE: resolve the link on its own line. For a dangling link, readlink -f prints nothing and fails,
 # which a nested $(dirname "$(readlink -f ...)") would hide, yielding "." (the run folder).
-upload_script="$(readlink -f output/upload.sh || true)"
+upload_script="$(readlink -f "$upload_link" || true)"
 if [[ ! -f "$upload_script" ]]; then
-    1>&2 echo "'$run_folder/output/upload.sh' links to a missing file; was the work dir removed?"
+    1>&2 echo "'$run_folder/$upload_link' links to a missing file; was the work dir removed?"
     exit 1
 fi
 scratch_dir="$(dirname "$upload_script")"

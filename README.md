@@ -92,8 +92,13 @@ pixi run pipeline \
 ```
 Any arguments after `METADATA_ACCESSION` will be passed directly to nextflow.
 To see the complete list of overrideable parameters, see [nextflow.config](./nextflow.config) (_params_ section).
-All logs, intermediates, and final output files are saved in `WORKSPACE_FOLDER`/`ANALYSIS_ACCESSION` where
-`ANALYSIS_ACCESSION` is the accession ID for the principal analysis containing the annotations TSV.
+Intermediates, downloads, and nextflow's own files are saved in `WORKSPACE_FOLDER`/`ANALYSIS_ACCESSION`
+where `ANALYSIS_ACCESSION` is the accession ID for the principal analysis containing the annotations
+TSV. Final outputs, trace files, the annotations TSV, and the nextflow logs are published to
+`OUTPUT_FOLDER`/`ANALYSIS_ACCESSION`. `OUTPUT_FOLDER` is set by `--output`; it defaults to
+`$OAK/$USER/igvf_pseudobulking` when `$OAK` is set (on Sherlock), otherwise to `WORKSPACE_FOLDER`. When
+it is not `WORKSPACE_FOLDER`, outputs are copied there rather than symlinked into `work/`. When they
+are symlinked, keep `work/` until you are done with the outputs.
 
 You can find a report with details of execution duration, resource usage, etc from the latest run by
 running
@@ -103,7 +108,7 @@ pixi run get-latest-report
 It will display an HTML file that can be opened in any web browser.
 
 Once you are done, you can delete all the intermediate and temporary files created by the pipeline
-(leaving the final outputs) by running
+(leaving the published outputs) by running
 ```bash
 pixi run clear "$ANALYSIS_ACCESSION"
 ```
@@ -114,18 +119,13 @@ pixi run clear all
 to clear _every_ pipeline run.
 
 ## Outputs
-Once the pipeline is done running, you will find the following directories inside your
-`WORKSPACE`/`ANALYSIS_ACCESSION` folder:
+Once the pipeline is done running, you will find the following inside your
+`OUTPUT_FOLDER`/`ANALYSIS_ACCESSION` folder:
 - `$METADATA_ACCESSION.tsv.gz` - the downloaded annotations TSV.
-- `raw_fragments/` — this directory will contain one fragments file named
-  `${ANALYSIS_ACCESSION}.tsv.gz` per IGVF analysis accession will be inside it
-- `raw_rna/` - this directory will contain one AnnData RNA count matrix named
-  `${ANALYSIS_ACCESSION}.h5ad` per IGVF analysis accession will be inside it
+- `.nextflow.log*` - the nextflow logs of past runs (only when `OUTPUT_FOLDER` is not
+  `WORKSPACE_FOLDER`; otherwise they are already there).
 - `trace/` - this directory contains information about the pipeline resource usage and execution
   sequence for past runs.
-- `work/` - this directory contains nested subfolders with intermediate files of nextflow processes.
-  It should not be removed until you are done with outputs, as outputs are generally symlinked from
-  within this folder.
 - `output/` - this directory contains final output files of the pseudobulking pipeline.
   -  `pseudobulks/` — this directory will contain one subdirectory per pseudobulk. These will be
      named `${cell_name}-${subsample}` where `cell_name` and `subsample` have been edited to replace
