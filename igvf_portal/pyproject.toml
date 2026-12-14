@@ -21,7 +21,7 @@ channels = ["conda-forge", "bioconda", "nodefaults"]
 # glibc=2.17 is needed because of ancient software on sherlock (CentOS 7, glibc 2.17). Without this, the solve
 # targets a newer glibc and locks manylinux_2_28 wheels that sherlock cannot load.
 platforms = [
-    { name = "sherlock-linux-64", platform = "linux-64", glibc = "2.17" },
+    { name = "sherlock-linux-64", subdir = "linux-64", glibc = "2.17" },
     "osx-arm64", "osx-64", "linux-aarch64"
 ]
 
