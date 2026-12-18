@@ -1,9 +1,9 @@
 # Dockerfile that containerizes a pixi project.
 ARG ENV_NAME
 
-# Use an ubuntu (release noble/2026.04) with pixi 0.82.1 pre-installed for the build image
-# https://github.com/prefix-dev/pixi-docker/pkgs/container/pixi/1421279891?tag=0.82.1-noble
-FROM ghcr.io/prefix-dev/pixi@sha256:f83a5fc6d1bb9a2ced27faf2b26c04c5eb618eed22fe13eb60f9225db4817ce0 AS build
+# Use an ubuntu (release noble/2026.04) with pixi 0.87.0 pre-installed for the build image
+# https://github.com/prefix-dev/pixi-docker/pkgs/container/pixi/1778005070?tag=0.87.0-noble
+FROM ghcr.io/prefix-dev/pixi@sha256:956c5b3640095935cec2f98e61decd53d2609dadda284e02b8d298e4ab53d4ab AS build
 ARG ENV_NAME
 
 # git is needed to resolve git+https pypi dependencies during pixi install
