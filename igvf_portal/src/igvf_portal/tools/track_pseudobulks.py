@@ -528,6 +528,28 @@ def _init_worker(
     _THREAD_LOCAL_DATA.blacklist = blacklist
 
 
+def _load_annotations_db(
+    output: Path, invalidate_db: Iterable[str], logger: logging.Logger
+) -> Path:
+    """Load annotations database and return path to it."""
+    output.mkdir(exist_ok=True, parents=True)
+    database_path = output / "tracker_db.pickle"
+    if database_path.exists():
+        with database_path.open("rb") as f_in:
+            global _ANNOTATIONS_DB
+            _ANNOTATIONS_DB = pickle.load(f_in)
+        for invalidate_ids in invalidate_db:
+            for invalidate_id in invalidate_ids.split(","):
+                try:
+                    _ANNOTATIONS_DB.pop(invalidate_id.strip())
+                except KeyError:
+                    logger.warning(
+                        f"'{invalidate_id}' cannot be invalidated because it is not in the tracker"
+                        "database."
+                    )
+    return database_path
+
+
 def track_pseudobulks(
     *,
     output: Path = Path("."),
@@ -539,6 +561,7 @@ def track_pseudobulks(
     google_service_account_json: Path | None = None,
     num_workers: int = _DEFAULT_NUM_WORKERS,
     igvf_mode: IgvfMode = IgvfMode.prod,
+    invalidate_db: Iterable[str] = (),
 ) -> None:
     """Write pseudobulk data set status to a table.
 
@@ -556,6 +579,8 @@ def track_pseudobulks(
         google_service_account_json: Path to google service account JSON.
         num_workers: Number of connections to the IGVF Portal. Must be >= 1.
         igvf_mode: Which IGVF server to use: "prod" or "staging"
+        invalidate_db: Comma-separated list of annotations file accessions to remove from the
+            tracker database and recompute the accessions for. Advanced use only, rarely needed.
     """
     utils.check_access_keys()
     # the root logger is outrageously noisy on info: move it to warning
@@ -570,12 +595,8 @@ def track_pseudobulks(
             "google_service_account_json must point to a valid credentials JSON to upload."
         )
 
-    output.mkdir(exist_ok=True, parents=True)
-    database_path = output / "tracker_db.pickle"
-    if database_path.exists():
-        with database_path.open("rb") as f_in:
-            global _ANNOTATIONS_DB
-            _ANNOTATIONS_DB = pickle.load(f_in)
+    database_path = _load_annotations_db(output=output, invalidate_db=invalidate_db, logger=logger)
+
     blacklist = _load_blacklist(output / "blacklist.json")
 
     pseudobulk_status_tsv = output / "pseudobulk_status.tsv"
